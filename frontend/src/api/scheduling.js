@@ -140,3 +140,14 @@ export function deleteChainRecord(serverCode, chainCode, recordId) {
     method: 'delete'
   })
 }
+
+/**
+ * 批量更新产品型号（根据品名）
+ */
+export function updateProductModel(productName, productModel) {
+  return request({
+    url: '/scheduling/update-product-model',
+    method: 'post',
+    params: { productName, productModel }
+  })
+}

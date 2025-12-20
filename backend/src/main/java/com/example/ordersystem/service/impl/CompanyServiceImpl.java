@@ -104,6 +104,12 @@ public class CompanyServiceImpl implements CompanyService {
         if (companyUpdateDTO.getCategory() != null) {
             existing.setCategory(companyUpdateDTO.getCategory());
         }
+        if (companyUpdateDTO.getProductName() != null) {
+            existing.setProduct_name(companyUpdateDTO.getProductName());
+        }
+        if (companyUpdateDTO.getProductModel() != null) {
+            existing.setProduct_model(companyUpdateDTO.getProductModel());
+        }
         if (companyUpdateDTO.getRemark() != null) {
             existing.setRemark(companyUpdateDTO.getRemark());
         }

@@ -57,6 +57,12 @@ const router = createRouter({
       meta: { title: '自动排公司', requiresAuth: true }
     },
     {
+      path: '/contract-management',
+      name: 'ContractManagement',
+      component: () => import('@/views/ContractManagement.vue'),
+      meta: { title: '合同管理', requiresAuth: true }
+    },
+    {
       path: '/scheduling-plan',
       redirect: '/scheduling-plan/server01',
       meta: { requiresAuth: true }

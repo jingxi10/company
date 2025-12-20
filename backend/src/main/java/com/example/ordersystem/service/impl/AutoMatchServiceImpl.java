@@ -44,6 +44,9 @@ public class AutoMatchServiceImpl implements AutoMatchService {
     private static final String END_COMPANY = "结尾公司";
     private static final String START_COMPANY = "初始公司";
     
+    // 匹配容差：允许开票量在±5%范围内都视为可匹配
+    private static final BigDecimal MATCH_TOLERANCE = BigDecimal.valueOf(0.05); // 5%容差
+    
     @Override
     @Transactional
     public List<AutoMatchVO> autoMatchCompanies(AutoMatchRequest request) {
@@ -160,22 +163,23 @@ public class AutoMatchServiceImpl implements AutoMatchService {
                 }
                 
                 // 查找可分配的下游公司
-                // 规则：1.初始公司不能等额匹配，必须拆分  2.连续等额匹配不能超过1-3次（随机），超过后必须拆分
-                List<Company> equalCompanies = new ArrayList<>();  // 等额公司
-                List<Company> smallerCompanies = new ArrayList<>(); // 小于的公司
+                // 规则：1.优先容差匹配（±5%）  2.连续等额匹配不能超过1-3次（随机），超过后必须拆分  3.拆分必须完全消化（±5%）
+                List<Company> equalCompanies = new ArrayList<>();  // 容差范围内的公司（±5%）
+                List<Company> smallerCompanies = new ArrayList<>(); // 小于且不在容差范围内的公司
                 
-                // 判断是否可以进行等额匹配
-                boolean canEqualMatch = !current.isStartCompany && current.consecutiveEqualMatchCount < maxConsecutiveEqualMatch;
+                // 判断是否可以进行等额匹配（移除初始公司限制）
+                boolean canEqualMatch = current.consecutiveEqualMatchCount < maxConsecutiveEqualMatch;
                 
                 for (Company company : availableCompanies) {
                     if (!usedCompanies.contains(company.getId())) {
                         if (currentCompany == null || !company.getId().equals(currentCompany.getId())) {
                             BigDecimal companyAmount = getInvoiceAmount(company);
                             if (companyAmount.compareTo(BigDecimal.ZERO) > 0) {
-                                if (canEqualMatch && companyAmount.compareTo(currentAmount) == 0) {
-                                    equalCompanies.add(company); // 等额（仅当允许等额匹配时）
-                                } else if (companyAmount.compareTo(currentAmount) < 0) {
-                                    smallerCompanies.add(company); // 小于
+                                // 使用容差匹配：允许±5%范围内的公司都视为"等额"
+                                if (canEqualMatch && isWithinTolerance(companyAmount, currentAmount)) {
+                                    equalCompanies.add(company); // 容差范围内视为等额
+                                } else if (companyAmount.compareTo(currentAmount) < 0 && !isWithinTolerance(companyAmount, currentAmount)) {
+                                    smallerCompanies.add(company); // 小于且不在容差范围内
                                 }
                             }
                         }
@@ -189,9 +193,7 @@ public class AutoMatchServiceImpl implements AutoMatchService {
                 List<Company> assignedDownstreams = new ArrayList<>();
                 int newConsecutiveEqualMatchCount = current.consecutiveEqualMatchCount; // 继承连续等额匹配次数
                 
-                if (current.isStartCompany) {
-                    log.info("初始公司 {} 不进行等额匹配，必须拆分", currentName);
-                } else if (current.consecutiveEqualMatchCount >= maxConsecutiveEqualMatch) {
+                if (current.consecutiveEqualMatchCount >= maxConsecutiveEqualMatch) {
                     log.info("连续等额匹配已达上限({})，{} 必须拆分", maxConsecutiveEqualMatch, currentName);
                 }
                 
@@ -215,9 +217,17 @@ public class AutoMatchServiceImpl implements AutoMatchService {
                     match.setPartnerCompanyId(equalDownstream.getId());
                     match.setPartnerCompanyName(equalDownstream.getCompanyName());
                     match.setPartnerCompanyInvoiceAmount(downstreamAmount);
-                    match.setMatchType("EQUAL_MATCH"); // 等额匹配
-                    match.setMatchDescription(String.format("链条%d-等额匹配（票额：%s，链条利润：%.3f）", 
-                        chainIndex, downstreamAmount, newChainProfit));
+                    match.setMatchType("EQUAL_MATCH"); // 等额匹配（含容差）
+                    
+                    // 计算差异百分比
+                    BigDecimal diff = currentAmount.subtract(downstreamAmount);
+                    BigDecimal diffPercent = BigDecimal.ZERO;
+                    if (currentAmount.compareTo(BigDecimal.ZERO) > 0) {
+                        diffPercent = diff.abs().divide(currentAmount, 4, BigDecimal.ROUND_HALF_UP).multiply(BigDecimal.valueOf(100));
+                    }
+                    
+                    match.setMatchDescription(String.format("链条%d-容差匹配（上游：%s，下游：%s，差异：%.2f%%，链条利润：%.3f）", 
+                        chainIndex, currentAmount, downstreamAmount, diffPercent, newChainProfit));
                     match.setChain(currentName + " -> " + equalDownstream.getCompanyName());
                     match.setUpstreamUnitPrice(currentUnitPrice);
                     match.setDownstreamProfitRetention(downstreamProfitRetention);
@@ -229,8 +239,8 @@ public class AutoMatchServiceImpl implements AutoMatchService {
                     chainProfit = newChainProfit;
                     newConsecutiveEqualMatchCount = current.consecutiveEqualMatchCount + 1; // 等额匹配计数+1
                     
-                    log.info("等额匹配：{} -> {}，票额：{}，链条利润：{}，连续等额次数：{}/{}", 
-                        currentName, equalDownstream.getCompanyName(), downstreamAmount, chainProfit, 
+                    log.info("容差匹配：{} -> {}，上游票额：{}，下游票额：{}，差异：{}%，链条利润：{}，连续等额次数：{}/{}", 
+                        currentName, equalDownstream.getCompanyName(), currentAmount, downstreamAmount, diffPercent, chainProfit, 
                         newConsecutiveEqualMatchCount, maxConsecutiveEqualMatch);
                     
                     if (chainProfit.compareTo(PROFIT_THRESHOLD) >= 0) {
@@ -239,60 +249,107 @@ public class AutoMatchServiceImpl implements AutoMatchService {
                     }
                 }
                 
-                // 如果没有等额匹配或初始公司必须拆分，进行拆分匹配
+                // 如果没有等额匹配，尝试拆分匹配（必须完全消化）
                 if (remainingAmount.compareTo(BigDecimal.ZERO) > 0) {
+                    // 步骤1：预判能否通过多个小公司完全消化
+                    BigDecimal totalSmallAmount = BigDecimal.ZERO;
+                    List<Company> validDownstreams = new ArrayList<>();
+                    
                     for (Company downstream : smallerCompanies) {
-                        BigDecimal downstreamProfitRetention = getProfitRetention(downstream);
-                        BigDecimal newChainProfit = chainProfit.add(downstreamProfitRetention);
-                        BigDecimal downstreamAmount = getInvoiceAmount(downstream);
+                        if (!usedCompanies.contains(downstream.getId())) {
+                            BigDecimal downstreamAmount = getInvoiceAmount(downstream);
+                            if (totalSmallAmount.add(downstreamAmount).compareTo(remainingAmount) <= 0) {
+                                validDownstreams.add(downstream);
+                                totalSmallAmount = totalSmallAmount.add(downstreamAmount);
+                                
+                                // 在容差范围内（±5%），停止搜索
+                                if (isWithinTolerance(totalSmallAmount, remainingAmount)) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    
+                    // 步骤2：只有能完全消化时（允许±5%容差）才执行拆分
+                    if (isWithinTolerance(totalSmallAmount, remainingAmount)) {
+                        BigDecimal diff = totalSmallAmount.subtract(remainingAmount);
+                        BigDecimal diffPercent = diff.abs().divide(remainingAmount, 4, BigDecimal.ROUND_HALF_UP).multiply(BigDecimal.valueOf(100));
+                        log.info("找到拆分方案：{} 可由 {} 个公司消化（总和：{}，差额：{}，百分比：{}%）", 
+                            remainingAmount, validDownstreams.size(), totalSmallAmount, diff, diffPercent);
                         
-                        if (remainingAmount.compareTo(downstreamAmount) < 0) {
-                            continue;
+                        // 执行拆分匹配
+                        for (Company downstream : validDownstreams) {
+                            BigDecimal downstreamProfitRetention = getProfitRetention(downstream);
+                            BigDecimal newChainProfit = chainProfit.add(downstreamProfitRetention);
+                            BigDecimal downstreamAmount = getInvoiceAmount(downstream);
+                            
+                            // 创建匹配记录
+                            AutoMatchVO match = new AutoMatchVO();
+                            if (current.isMergeNode) {
+                                match.setMainCompanyId(null);
+                                match.setMainCompanyName(current.mergeName);
+                                match.setMainCompanyInvoiceAmount(current.mergeAmount);
+                            } else {
+                                match.setMainCompanyId(currentCompany.getId());
+                                match.setMainCompanyName(currentCompany.getCompanyName());
+                                match.setMainCompanyInvoiceAmount(getInvoiceAmount(currentCompany));
+                            }
+                            match.setPartnerCompanyId(downstream.getId());
+                            match.setPartnerCompanyName(downstream.getCompanyName());
+                            match.setPartnerCompanyInvoiceAmount(downstreamAmount);
+                            match.setMatchType("SPLIT_MATCH");
+                            match.setMatchDescription(String.format("链条%d-第%d层-完全拆分（分配：%s，链条利润：%.3f）", 
+                                chainIndex, currentLevel, downstreamAmount, newChainProfit));
+                            match.setChain(currentName + " -> " + downstream.getCompanyName());
+                            match.setUpstreamUnitPrice(currentUnitPrice);
+                            match.setDownstreamProfitRetention(downstreamProfitRetention);
+                            
+                            allMatchResults.add(match);
+                            usedCompanies.add(downstream.getId());
+                            assignedDownstreams.add(downstream);
+                            remainingAmount = remainingAmount.subtract(downstreamAmount);
+                            
+                            // 累加本链条利润留存
+                            chainProfit = newChainProfit;
+                            newConsecutiveEqualMatchCount = 0; // 拆分匹配后重置连续等额匹配计数
+                            
+                            log.info("拆分匹配：{} -> {}，票额：{}，链条利润：{}（连续等额计数重置）", 
+                                currentName, downstream.getCompanyName(), downstreamAmount, chainProfit);
+                            
+                            // 检查是否达到阈值
+                            if (chainProfit.compareTo(PROFIT_THRESHOLD) >= 0) {
+                                chainProfitReached = true;
+                                log.info("====== 链条{}利润达阈值 {} ======", chainIndex, PROFIT_THRESHOLD);
+                            }
                         }
                         
-                        // 创建匹配记录
-                        AutoMatchVO match = new AutoMatchVO();
+                        // 完全消化，剩余归零
+                        remainingAmount = BigDecimal.ZERO;
+                        
+                    } else {
+                        // 无法完全消化，结束当前节点的处理
+                        log.warn("公司 {} 无法完全拆分（需要：{}，可分配：{}，差额：{}），链条终止", 
+                            currentName, remainingAmount, totalSmallAmount, remainingAmount.subtract(totalSmallAmount));
+                        
+                        // 标记为无法分配
+                        AutoMatchVO remainingMatch = new AutoMatchVO();
                         if (current.isMergeNode) {
-                            match.setMainCompanyId(null);
-                            match.setMainCompanyName(current.mergeName);
-                            match.setMainCompanyInvoiceAmount(current.mergeAmount);
+                            remainingMatch.setMainCompanyId(null);
+                            remainingMatch.setMainCompanyName(current.mergeName);
                         } else {
-                            match.setMainCompanyId(currentCompany.getId());
-                            match.setMainCompanyName(currentCompany.getCompanyName());
-                            match.setMainCompanyInvoiceAmount(getInvoiceAmount(currentCompany));
+                            remainingMatch.setMainCompanyId(currentCompany.getId());
+                            remainingMatch.setMainCompanyName(currentCompany.getCompanyName());
                         }
-                        match.setPartnerCompanyId(downstream.getId());
-                        match.setPartnerCompanyName(downstream.getCompanyName());
-                        match.setPartnerCompanyInvoiceAmount(downstreamAmount);
-                        match.setMatchType("SPLIT_MATCH");
-                        match.setMatchDescription(String.format("链条%d-第%d层（分配：%s，剩余：%s，链条利润：%.3f）", 
-                            chainIndex, currentLevel, downstreamAmount, 
-                            remainingAmount.subtract(downstreamAmount), newChainProfit));
-                        match.setChain(currentName + " -> " + downstream.getCompanyName());
-                        match.setUpstreamUnitPrice(currentUnitPrice);
-                        match.setDownstreamProfitRetention(downstreamProfitRetention);
+                        remainingMatch.setMainCompanyInvoiceAmount(currentAmount);
+                        remainingMatch.setPartnerCompanyId(null);
+                        remainingMatch.setPartnerCompanyName("【无法完全拆分】");
+                        remainingMatch.setPartnerCompanyInvoiceAmount(remainingAmount);
+                        remainingMatch.setMatchType("REMAINING");
+                        remainingMatch.setMatchDescription(String.format("链条%d-第%d层无法完全拆分：需要%s，可分配%s", 
+                            chainIndex, currentLevel, remainingAmount, totalSmallAmount));
+                        allMatchResults.add(remainingMatch);
                         
-                        allMatchResults.add(match);
-                        usedCompanies.add(downstream.getId());
-                        assignedDownstreams.add(downstream);
-                        remainingAmount = remainingAmount.subtract(downstreamAmount);
-                        
-                        // 累加本链条利润留存
-                        chainProfit = newChainProfit;
-                        newConsecutiveEqualMatchCount = 0; // 拆分匹配后重置连续等额匹配计数
-                        
-                        log.info("拆分匹配：{} -> {}，票额：{}，剩余：{}，链条利润：{}（连续等额计数重置）", 
-                            currentName, downstream.getCompanyName(), downstreamAmount, remainingAmount, chainProfit);
-                        
-                        // 检查是否达到阈值
-                        if (chainProfit.compareTo(PROFIT_THRESHOLD) >= 0) {
-                            chainProfitReached = true;
-                            log.info("====== 链条{}利润达阈值 {} ======", chainIndex, PROFIT_THRESHOLD);
-                        }
-                        
-                        if (remainingAmount.compareTo(BigDecimal.ZERO) <= 0) {
-                            break;
-                        }
+                        remainingAmount = BigDecimal.ZERO; // 终止当前节点
                     }
                 }
                 
@@ -652,6 +709,35 @@ public class AutoMatchServiceImpl implements AutoMatchService {
         return companyId.equals(transitionCompany1Id) || 
                companyId.equals(transitionCompany2Id) || 
                companyId.equals(endCompanyId);
+    }
+    
+    /**
+     * 判断两个开票量是否在容差范围内（±5%）
+     * 例如：targetAmount=100，则companyAmount在95-105范围内都返回true
+     * 
+     * @param companyAmount 候选公司的开票量
+     * @param targetAmount 目标开票量
+     * @return true表示在容差范围内，可以匹配
+     */
+    private boolean isWithinTolerance(BigDecimal companyAmount, BigDecimal targetAmount) {
+        if (companyAmount == null || targetAmount == null || targetAmount.compareTo(BigDecimal.ZERO) == 0) {
+            return false;
+        }
+        
+        // 计算容差范围：目标值 ± 5%
+        BigDecimal tolerance = targetAmount.multiply(MATCH_TOLERANCE); // 5%的容差值
+        BigDecimal lowerBound = targetAmount.subtract(tolerance); // 下界：95%
+        BigDecimal upperBound = targetAmount.add(tolerance); // 上界：105%
+        
+        // 检查候选值是否在范围内
+        boolean withinRange = companyAmount.compareTo(lowerBound) >= 0 && companyAmount.compareTo(upperBound) <= 0;
+        
+        if (withinRange) {
+            log.debug("开票量 {} 在目标 {} 的容差范围内（{}~{}）", 
+                companyAmount, targetAmount, lowerBound, upperBound);
+        }
+        
+        return withinRange;
     }
     
     /**

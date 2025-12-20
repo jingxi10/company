@@ -36,6 +36,7 @@ public interface SchedulingService {
      * @param mainCompany 上游名称（可选，模糊查询）
      * @param partnerCompany 下游名称（可选，模糊查询）
      * @param category 类目（可选，精确匹配）
+     * @param productName 品名（可选，精确匹配）
      * @return 分页的业务记录
      */
     Page<SchedulingRecordVO> getChainRecords(
@@ -45,7 +46,8 @@ public interface SchedulingService {
             Long pageSize,
             String mainCompany,
             String partnerCompany,
-            String category
+            String category,
+            String productName
     );
 
     /**
@@ -66,6 +68,15 @@ public interface SchedulingService {
      * @return 类目列表
      */
     List<String> getCategories(String serverCode, String chainCode);
+
+    /**
+     * 根据品名批量更新产品型号
+     * 
+     * @param productName 品名
+     * @param productModel 产品型号
+     * @return 更新的记录数
+     */
+    int updateProductModelByProductName(String productName, String productModel);
 
     /**
      * 获取上游的所有业务记录（跨服务器和链条）

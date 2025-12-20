@@ -30,6 +30,12 @@ public class CompanyUpdateDTO implements Serializable {
     @Schema(description = "类目", example = "电子产品")
     private String category;
 
+    @Schema(description = "品名", example = "服务器")
+    private String productName;
+
+    @Schema(description = "产品型号", example = "RH2288H V5")
+    private String productModel;
+
     @Schema(description = "备注", example = "急需处理")
     private String remark;
 

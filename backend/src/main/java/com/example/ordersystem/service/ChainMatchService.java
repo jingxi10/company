@@ -29,6 +29,9 @@ public class ChainMatchService {
 
     @Autowired
     private SchedulingCompanyMapper schedulingCompanyMapper;
+    
+    // 匹配容差：允许开票量在±5%范围内都视为可匹配
+    private static final double MATCH_TOLERANCE = 0.05; // 5%
 
     /**
      * 执行链条匹配
@@ -203,11 +206,23 @@ public class ChainMatchService {
                     }
                 }
                 
-                // 非初始节点：先等额匹配1-3次
+                // 非初始节点：先等额匹配（根据开票量大小动态调整次数）
                 if (!processed) {
                     List<CompanyInvoiceData> equalMatches = findEqualMatches(candidatePool, usedCompanyIds, targetQuantity);
                     if (!equalMatches.isEmpty()) {
-                        int maxEqualMatch = 1 + random.nextInt(3);
+                        // 根据开票量大小动态调整等额匹配次数
+                        int maxEqualMatch;
+                        if (targetQuantity >= 500) {
+                            maxEqualMatch = 5 + random.nextInt(6);  // 大数值（≥500票）：5-10次
+                        } else if (targetQuantity >= 200) {
+                            maxEqualMatch = 3 + random.nextInt(5);  // 中数值（≥200票）：3-7次
+                        } else {
+                            maxEqualMatch = 1 + random.nextInt(3);  // 小数值（<200票）：1-3次
+                        }
+                        
+                        chain.getLogs().add("【开始容差匹配】" + parentNode.getCompanyName() + 
+                                "（开票量=" + targetQuantity + "，允许匹配" + maxEqualMatch + "次）");
+                        
                         ChainNode currentNode = parentNode;
                         int equalCount = 0;
                         
@@ -219,8 +234,15 @@ public class ChainMatchService {
                             
                             if (!matches.isEmpty()) {
                                 CompanyInvoiceData matchCompany = matches.get(0);
-                                chain.getLogs().add("【等额" + (i+1) + "/" + maxEqualMatch + "】" + currentNode.getCompanyName() + 
-                                    "(开票量:" + qty + ") → " + matchCompany.getCompanyName() + "(开票量:" + matchCompany.getInvoiceQuantity() + ")");
+                                
+                                // 计算开票量差异
+                                int diff = Math.abs(matchCompany.getInvoiceQuantity() - qty);
+                                double diffPercent = (double) diff / qty * 100;
+                                
+                                chain.getLogs().add("【容差匹配" + (i+1) + "/" + maxEqualMatch + "】" + 
+                                        currentNode.getCompanyName() + "(" + qty + "票) → " + 
+                                        matchCompany.getCompanyName() + "(" + matchCompany.getInvoiceQuantity() + "票)" +
+                                        "（差异: " + diff + "票, " + String.format("%.2f", diffPercent) + "%）");
                                 
                                 ChainNode matchNode = createNode(nodeIdSeq[0]++, matchCompany, "NORMAL", "EQUAL", currentNode);
                                 chain.getNodes().add(matchNode);
@@ -326,9 +348,23 @@ public class ChainMatchService {
                     }
                 }
                 
-                // 等额和拆分都不行，等待合并
+                // 等额和拆分都不行，直接流向过渡公司
                 if (!processed) {
-                    chain.getLogs().add("【等待合并】" + parentNode.getCompanyName() + "(" + targetQuantity + ")");
+                    chain.getLogs().add("【无法匹配→过渡公司】" + parentNode.getCompanyName() + 
+                            "（开票量=" + targetQuantity + 
+                            ", 件数=" + parentNode.getItemCount() + 
+                            ", 总金额=" + parentNode.getTotalAmount() + 
+                            "，原因：找不到±5%范围内的等额公司，也无法拆分）");
+                    
+                    // 调试：检查节点是否有总金额
+                    if (parentNode.getTotalAmount() == null || parentNode.getTotalAmount().compareTo(BigDecimal.ZERO) == 0) {
+                        System.out.println("⚠️ 警告：流向过渡公司的节点 " + parentNode.getCompanyName() + " 总金额为0或null！");
+                        System.out.println("   节点详情: 匹配类型=" + parentNode.getMatchType() + 
+                                ", 角色=" + parentNode.getRole() + 
+                                ", 单价=" + parentNode.getUnitPrice() +
+                                ", 件数=" + parentNode.getItemCount());
+                    }
+                    
                     waitingForMerge.add(parentNode);
                 }
             }
@@ -379,6 +415,34 @@ public class ChainMatchService {
                                 }
                                 
                                 ChainNode mergeNode = createNode(nodeIdSeq[0]++, mergeCompany, "NORMAL", "MERGE", groupToMerge.get(0));
+                                
+                                // 合并节点：先计算每个被合并公司流向合并公司的总金额，再相加
+                                // 获取合并公司的利润留存
+                                BigDecimal mergeProfitRetention = mergeNode.getProfitRetention();
+                                
+                                // 计算合并后的件数（直接相加）
+                                int mergedItemCount = groupToMerge.stream()
+                                        .mapToInt(n -> n.getItemCount() != null ? n.getItemCount() : 0)
+                                        .sum();
+                                
+                                // 计算合并后的总金额：对每个被合并公司的总金额进行加成后相加
+                                BigDecimal mergedTotalAmount = groupToMerge.stream()
+                                        .map(n -> {
+                                            BigDecimal nodeTotalAmount = n.getTotalAmount() != null ? n.getTotalAmount() : BigDecimal.ZERO;
+                                            // 用合并公司的利润留存计算加成后的总金额
+                                            return nodeTotalAmount.multiply(mergeProfitRetention.add(BigDecimal.ONE));
+                                        })
+                                        .reduce(BigDecimal.ZERO, BigDecimal::add)
+                                        .setScale(0, RoundingMode.HALF_UP);
+                                
+                                // 更新合并节点的件数和总金额
+                                mergeNode.setItemCount(mergedItemCount);
+                                mergeNode.setTotalAmount(mergedTotalAmount);
+                                
+                                // 重新计算单价：单价 = 总金额 / 件数
+                                BigDecimal mergedUnitPrice = calculateUnitPrice(mergedTotalAmount, BigDecimal.valueOf(mergedItemCount));
+                                mergeNode.setUnitPrice(mergedUnitPrice);
+                                
                                 chain.getNodes().add(mergeNode);
                                 usedCompanyIds.add(mergeCompany.getId());
                                 profitHolder[0] = profitHolder[0].add(safeProfit(mergeCompany.getProfitRetention()));
@@ -387,9 +451,25 @@ public class ChainMatchService {
                                     chain.getEdges().add(createEdge(leaf.getNodeId(), mergeNode.getNodeId(), "MERGE"));
                                 }
                                 
-                                chain.getLogs().add("【合并" + mergeGroupIndex + "】" + groupToMerge.stream()
-                                        .map(n -> n.getCompanyName() + "(" + n.getInvoiceQuantity() + ")")
-                                        .collect(Collectors.joining(" + ")) + " = " + comboQuantity + " → " + mergeCompany.getCompanyName());
+                                // 构建详细的日志信息
+                                StringBuilder mergeLog = new StringBuilder();
+                                mergeLog.append("【合并").append(mergeGroupIndex).append("】");
+                                mergeLog.append(groupToMerge.stream()
+                                        .map(n -> n.getCompanyName() + "(" + n.getInvoiceQuantity() + "票)")
+                                        .collect(Collectors.joining(" + ")));
+                                mergeLog.append(" = ").append(comboQuantity).append("票 → ").append(mergeCompany.getCompanyName());
+                                mergeLog.append("（利润=").append(mergeProfitRetention).append("）");
+                                mergeLog.append("\n  计算过程：");
+                                for (ChainNode n : groupToMerge) {
+                                    BigDecimal nodeTotal = n.getTotalAmount() != null ? n.getTotalAmount() : BigDecimal.ZERO;
+                                    BigDecimal calculated = nodeTotal.multiply(mergeProfitRetention.add(BigDecimal.ONE)).setScale(0, RoundingMode.HALF_UP);
+                                    mergeLog.append(n.getCompanyName()).append("(").append(nodeTotal).append("×").append(mergeProfitRetention.add(BigDecimal.ONE)).append("=").append(calculated).append(") + ");
+                                }
+                                String logStr = mergeLog.toString();
+                                logStr = logStr.substring(0, logStr.length() - 3); // 移除最后的 " + "
+                                logStr += " = " + mergedTotalAmount + "元";
+                                logStr += "，合并件数=" + mergedItemCount + "，计算单价=" + mergedUnitPrice;
+                                chain.getLogs().add(logStr);
                                 
                                 mergeResults.add(mergeNode);
                                 foundMatch = true;
@@ -400,53 +480,33 @@ public class ChainMatchService {
                         }
                     }
                     
-                    // 如果组合都找不到，尝试单个节点等额匹配（允许复用）
+                    // 如果组合都找不到，尝试单个节点等额匹配
                     if (!foundMatch && !toMerge.isEmpty()) {
                         ChainNode singleNode = toMerge.get(0);
-                        Integer nodeQty = singleNode.getInvoiceQuantity();
-                        
-                        // 优先从未使用的公司中找
-                        List<CompanyInvoiceData> singleMatch = findEqualMatches(candidatePool, usedCompanyIds, nodeQty);
+                        List<CompanyInvoiceData> singleMatch = findEqualMatches(candidatePool, usedCompanyIds, singleNode.getInvoiceQuantity());
                         
                         if (!singleMatch.isEmpty()) {
                             toMerge.remove(0);
                             CompanyInvoiceData matchCompany = singleMatch.get(0);
+                            
+                            // 计算开票量差异
+                            Integer singleQty = singleNode.getInvoiceQuantity();
+                            int diff = Math.abs(matchCompany.getInvoiceQuantity() - singleQty);
+                            double diffPercent = singleQty > 0 ? (double) diff / singleQty * 100 : 0;
+                            
                             ChainNode matchNode = createNode(nodeIdSeq[0]++, matchCompany, "NORMAL", "EQUAL", singleNode);
                             chain.getNodes().add(matchNode);
                             chain.getEdges().add(createEdge(singleNode.getNodeId(), matchNode.getNodeId(), "EQUAL"));
                             usedCompanyIds.add(matchCompany.getId());
                             profitHolder[0] = profitHolder[0].add(safeProfit(matchCompany.getProfitRetention()));
                             
-                            chain.getLogs().add("【单节点等额】" + singleNode.getCompanyName() + 
-                                "(开票量:" + nodeQty + ") → " + matchCompany.getCompanyName() + 
-                                "(开票量:" + matchCompany.getInvoiceQuantity() + ")");
+                            chain.getLogs().add("【单节点容差匹配】" + 
+                                    singleNode.getCompanyName() + "(" + singleQty + "票) → " + 
+                                    matchCompany.getCompanyName() + "(" + matchCompany.getInvoiceQuantity() + "票)" +
+                                    "（差异: " + diff + "票, " + String.format("%.2f", diffPercent) + "%）");
                             mergeResults.add(matchNode);
                             foundMatch = true;
                             noMatchCount = 0;
-                        } else {
-                            // 从已使用的公司中找等额匹配（复用），但不能是自己
-                            List<CompanyInvoiceData> reusableMatch = candidatePool.stream()
-                                    .filter(c -> c.getInvoiceQuantity() != null)
-                                    .filter(c -> nodeQty.equals(c.getInvoiceQuantity()))
-                                    .filter(c -> !c.getCompanyName().equals(singleNode.getCompanyName()))  // 不能是自己
-                                    .collect(Collectors.toList());
-                            
-                            if (!reusableMatch.isEmpty()) {
-                                toMerge.remove(0);
-                                CompanyInvoiceData matchCompany = reusableMatch.get(0);
-                                ChainNode matchNode = createNode(nodeIdSeq[0]++, matchCompany, "NORMAL", "EQUAL", singleNode);
-                                chain.getNodes().add(matchNode);
-                                chain.getEdges().add(createEdge(singleNode.getNodeId(), matchNode.getNodeId(), "EQUAL"));
-                                // 不添加到usedCompanyIds，因为是复用
-                                profitHolder[0] = profitHolder[0].add(safeProfit(matchCompany.getProfitRetention()));
-                                
-                                chain.getLogs().add("【单节点等额-复用】" + singleNode.getCompanyName() + 
-                                    "(开票量:" + nodeQty + ") → " + matchCompany.getCompanyName() + 
-                                    "(开票量:" + matchCompany.getInvoiceQuantity() + ") - 复用公司");
-                                mergeResults.add(matchNode);
-                                foundMatch = true;
-                                noMatchCount = 0;
-                            }
                         }
                     }
                     
@@ -512,6 +572,34 @@ public class ChainMatchService {
                                     }
                                     
                                     ChainNode mergeNode = createNode(nodeIdSeq[0]++, mergeCompany, "NORMAL", "MERGE", group.get(0));
+                                    
+                                    // 合并节点：先计算每个被合并公司流向合并公司的总金额，再相加
+                                    // 获取合并公司的利润留存
+                                    BigDecimal mergeProfitRetention = mergeNode.getProfitRetention();
+                                    
+                                    // 计算合并后的件数（直接相加）
+                                    int mergedItemCount = group.stream()
+                                            .mapToInt(n -> n.getItemCount() != null ? n.getItemCount() : 0)
+                                            .sum();
+                                    
+                                    // 计算合并后的总金额：对每个被合并公司的总金额进行加成后相加
+                                    BigDecimal mergedTotalAmount = group.stream()
+                                            .map(n -> {
+                                                BigDecimal nodeTotalAmount = n.getTotalAmount() != null ? n.getTotalAmount() : BigDecimal.ZERO;
+                                                // 用合并公司的利润留存计算加成后的总金额
+                                                return nodeTotalAmount.multiply(mergeProfitRetention.add(BigDecimal.ONE));
+                                            })
+                                            .reduce(BigDecimal.ZERO, BigDecimal::add)
+                                            .setScale(0, RoundingMode.HALF_UP);
+                                    
+                                    // 更新合并节点的件数和总金额
+                                    mergeNode.setItemCount(mergedItemCount);
+                                    mergeNode.setTotalAmount(mergedTotalAmount);
+                                    
+                                    // 重新计算单价：单价 = 总金额 / 件数
+                                    BigDecimal mergedUnitPrice = calculateUnitPrice(mergedTotalAmount, BigDecimal.valueOf(mergedItemCount));
+                                    mergeNode.setUnitPrice(mergedUnitPrice);
+                                    
                                     chain.getNodes().add(mergeNode);
                                     usedCompanyIds.add(mergeCompany.getId());
                                     profitHolder[0] = profitHolder[0].add(safeProfit(mergeCompany.getProfitRetention()));
@@ -520,9 +608,25 @@ public class ChainMatchService {
                                         chain.getEdges().add(createEdge(leaf.getNodeId(), mergeNode.getNodeId(), "MERGE"));
                                     }
                                     
-                                    chain.getLogs().add("【强制合并】" + group.stream()
-                                            .map(n -> n.getCompanyName() + "(" + n.getInvoiceQuantity() + ")")
-                                            .collect(Collectors.joining(" + ")) + " = " + qty + " → " + mergeCompany.getCompanyName());
+                                    // 构建详细的日志信息
+                                    StringBuilder mergeLog = new StringBuilder();
+                                    mergeLog.append("【强制合并】");
+                                    mergeLog.append(group.stream()
+                                            .map(n -> n.getCompanyName() + "(" + n.getInvoiceQuantity() + "票)")
+                                            .collect(Collectors.joining(" + ")));
+                                    mergeLog.append(" = ").append(qty).append("票 → ").append(mergeCompany.getCompanyName());
+                                    mergeLog.append("（利润=").append(mergeProfitRetention).append("）");
+                                    mergeLog.append("\n  计算过程：");
+                                    for (ChainNode n : group) {
+                                        BigDecimal nodeTotal = n.getTotalAmount() != null ? n.getTotalAmount() : BigDecimal.ZERO;
+                                        BigDecimal calculated = nodeTotal.multiply(mergeProfitRetention.add(BigDecimal.ONE)).setScale(0, RoundingMode.HALF_UP);
+                                        mergeLog.append(n.getCompanyName()).append("(").append(nodeTotal).append("×").append(mergeProfitRetention.add(BigDecimal.ONE)).append("=").append(calculated).append(") + ");
+                                    }
+                                    String logStr = mergeLog.toString();
+                                    logStr = logStr.substring(0, logStr.length() - 3);
+                                    logStr += " = " + mergedTotalAmount + "元";
+                                    logStr += "，合并件数=" + mergedItemCount + "，计算单价=" + mergedUnitPrice;
+                                    chain.getLogs().add(logStr);
                                     
                                     forceMergeResults.add(mergeNode);
                                     found = true;
@@ -531,75 +635,31 @@ public class ChainMatchService {
                             }
                         }
                         
-                        // 如果组合找不到，尝试找等额公司（允许复用已使用的公司）
+                        // 如果组合找不到，尝试找任意可用公司继续
                         if (!found && !toForceMerge.isEmpty()) {
                             ChainNode singleNode = toForceMerge.get(0);
                             Integer nodeQty = singleNode.getInvoiceQuantity();
                             
-                            // 第一步：优先从未使用的公司中找等额匹配
-                            List<CompanyInvoiceData> equalCompanies = findEqualMatches(candidatePool, usedCompanyIds, nodeQty);
+                            // 找任意一个可用公司
+                            List<CompanyInvoiceData> anyCompanies = candidatePool.stream()
+                                    .filter(c -> !usedCompanyIds.contains(c.getId()))
+                                    .filter(c -> c.getInvoiceQuantity() != null && c.getInvoiceQuantity() > 0)
+                                    .limit(1)
+                                    .collect(Collectors.toList());
                             
-                            if (!equalCompanies.isEmpty()) {
-                                // 找到未使用的等额公司
+                            if (!anyCompanies.isEmpty()) {
                                 toForceMerge.remove(0);
-                                CompanyInvoiceData equalCompany = equalCompanies.get(0);
-                                ChainNode equalNode = createNode(nodeIdSeq[0]++, equalCompany, "NORMAL", "EQUAL", singleNode);
-                                chain.getNodes().add(equalNode);
-                                chain.getEdges().add(createEdge(singleNode.getNodeId(), equalNode.getNodeId(), "EQUAL"));
-                                usedCompanyIds.add(equalCompany.getId());
-                                profitHolder[0] = profitHolder[0].add(safeProfit(equalCompany.getProfitRetention()));
+                                CompanyInvoiceData anyCompany = anyCompanies.get(0);
+                                ChainNode anyNode = createNode(nodeIdSeq[0]++, anyCompany, "NORMAL", "EQUAL", singleNode);
+                                chain.getNodes().add(anyNode);
+                                chain.getEdges().add(createEdge(singleNode.getNodeId(), anyNode.getNodeId(), "EQUAL"));
+                                usedCompanyIds.add(anyCompany.getId());
+                                profitHolder[0] = profitHolder[0].add(safeProfit(anyCompany.getProfitRetention()));
                                 
-                                chain.getLogs().add("【等额匹配】" + singleNode.getCompanyName() + "(" + nodeQty + ") → " + 
-                                        equalCompany.getCompanyName() + "(" + equalCompany.getInvoiceQuantity() + ")");
-                                forceMergeResults.add(equalNode);
+                                chain.getLogs().add("【任意匹配】" + singleNode.getCompanyName() + "(" + nodeQty + ") → " + 
+                                        anyCompany.getCompanyName() + "(" + anyCompany.getInvoiceQuantity() + ")");
+                                forceMergeResults.add(anyNode);
                                 found = true;
-                            } else {
-                                // 第二步：从已使用的公司中找等额匹配（复用公司），但不能是自己
-                                List<CompanyInvoiceData> reusableCompanies = candidatePool.stream()
-                                        .filter(c -> c.getInvoiceQuantity() != null)
-                                        .filter(c -> nodeQty.equals(c.getInvoiceQuantity()))
-                                        .filter(c -> !c.getCompanyName().equals(singleNode.getCompanyName()))  // 不能是自己
-                                        .collect(Collectors.toList());
-                                
-                                if (!reusableCompanies.isEmpty()) {
-                                    // 找到可复用的等额公司
-                                    toForceMerge.remove(0);
-                                    CompanyInvoiceData reusableCompany = reusableCompanies.get(0);
-                                    ChainNode reusableNode = createNode(nodeIdSeq[0]++, reusableCompany, "NORMAL", "EQUAL", singleNode);
-                                    chain.getNodes().add(reusableNode);
-                                    chain.getEdges().add(createEdge(singleNode.getNodeId(), reusableNode.getNodeId(), "EQUAL"));
-                                    // 注意：不添加到usedCompanyIds，因为是复用
-                                    profitHolder[0] = profitHolder[0].add(safeProfit(reusableCompany.getProfitRetention()));
-                                    
-                                    chain.getLogs().add("【等额匹配-复用】" + singleNode.getCompanyName() + "(" + nodeQty + ") → " + 
-                                            reusableCompany.getCompanyName() + "(" + reusableCompany.getInvoiceQuantity() + ") - 复用公司");
-                                    forceMergeResults.add(reusableNode);
-                                    found = true;
-                                } else {
-                                    // 第三步：实在找不到等额的，才使用兜底匹配（开票量不等）
-                                    // 这种情况应该很少发生
-                                    List<CompanyInvoiceData> anyCompanies = candidatePool.stream()
-                                            .filter(c -> !usedCompanyIds.contains(c.getId()))
-                                            .filter(c -> c.getInvoiceQuantity() != null && c.getInvoiceQuantity() > 0)
-                                            .limit(1)
-                                            .collect(Collectors.toList());
-                                    
-                                    if (!anyCompanies.isEmpty()) {
-                                        toForceMerge.remove(0);
-                                        CompanyInvoiceData anyCompany = anyCompanies.get(0);
-                                        
-                                        ChainNode fallbackNode = createNode(nodeIdSeq[0]++, anyCompany, "NORMAL", "FALLBACK", singleNode);
-                                        chain.getNodes().add(fallbackNode);
-                                        chain.getEdges().add(createEdge(singleNode.getNodeId(), fallbackNode.getNodeId(), "FALLBACK"));
-                                        usedCompanyIds.add(anyCompany.getId());
-                                        profitHolder[0] = profitHolder[0].add(safeProfit(anyCompany.getProfitRetention()));
-                                        
-                                        chain.getLogs().add("【⚠️ 兜底匹配】" + singleNode.getCompanyName() + "(" + nodeQty + ") → " + 
-                                                anyCompany.getCompanyName() + "(" + anyCompany.getInvoiceQuantity() + ") - 开票量不匹配！");
-                                        forceMergeResults.add(fallbackNode);
-                                        found = true;
-                                    }
-                                }
                             }
                         }
                         
@@ -796,6 +856,34 @@ public class ChainMatchService {
             if (!mergeMatches.isEmpty()) {
                 CompanyInvoiceData mergeCompany = mergeMatches.get(0);
                 ChainNode mergeNode = createNode(nodeIdSeq[0]++, mergeCompany, "NORMAL", "MERGE", groupToMerge.get(0));
+                
+                // 合并节点：先计算每个被合并公司流向合并公司的总金额，再相加
+                // 获取合并公司的利润留存
+                BigDecimal mergeProfitRetention = mergeNode.getProfitRetention();
+                
+                // 计算合并后的件数（直接相加）
+                int mergedItemCount = groupToMerge.stream()
+                        .mapToInt(n -> n.getItemCount() != null ? n.getItemCount() : 0)
+                        .sum();
+                
+                // 计算合并后的总金额：对每个被合并公司的总金额进行加成后相加
+                BigDecimal mergedTotalAmount = groupToMerge.stream()
+                        .map(n -> {
+                            BigDecimal nodeTotalAmount = n.getTotalAmount() != null ? n.getTotalAmount() : BigDecimal.ZERO;
+                            // 用合并公司的利润留存计算加成后的总金额
+                            return nodeTotalAmount.multiply(mergeProfitRetention.add(BigDecimal.ONE));
+                        })
+                        .reduce(BigDecimal.ZERO, BigDecimal::add)
+                        .setScale(0, RoundingMode.HALF_UP);
+                
+                // 更新合并节点的件数和总金额
+                mergeNode.setItemCount(mergedItemCount);
+                mergeNode.setTotalAmount(mergedTotalAmount);
+                
+                // 重新计算单价：单价 = 总金额 / 件数
+                BigDecimal mergedUnitPrice = calculateUnitPrice(mergedTotalAmount, BigDecimal.valueOf(mergedItemCount));
+                mergeNode.setUnitPrice(mergedUnitPrice);
+                
                 chain.getNodes().add(mergeNode);
                 usedCompanyIds.add(mergeCompany.getId());
                 profitHolder[0] = profitHolder[0].add(safeProfit(mergeCompany.getProfitRetention()));
@@ -805,10 +893,25 @@ public class ChainMatchService {
                     chain.getEdges().add(createEdge(leaf.getNodeId(), mergeNode.getNodeId(), "MERGE"));
                 }
                 
-                chain.getLogs().add("合并组" + mergeGroupIndex + ": " + groupToMerge.stream()
-                        .map(n -> n.getCompanyName() + "(" + n.getInvoiceQuantity() + ")")
-                        .collect(Collectors.joining(" + ")) + " = " + groupQuantity + 
-                        " → " + mergeCompany.getCompanyName());
+                // 构建详细的日志信息
+                StringBuilder mergeLog = new StringBuilder();
+                mergeLog.append("合并组").append(mergeGroupIndex).append(": ");
+                mergeLog.append(groupToMerge.stream()
+                        .map(n -> n.getCompanyName() + "(" + n.getInvoiceQuantity() + "票)")
+                        .collect(Collectors.joining(" + ")));
+                mergeLog.append(" = ").append(groupQuantity).append("票 → ").append(mergeCompany.getCompanyName());
+                mergeLog.append("（利润=").append(mergeProfitRetention).append("）");
+                mergeLog.append("\n  计算过程：");
+                for (ChainNode n : groupToMerge) {
+                    BigDecimal nodeTotal = n.getTotalAmount() != null ? n.getTotalAmount() : BigDecimal.ZERO;
+                    BigDecimal calculated = nodeTotal.multiply(mergeProfitRetention.add(BigDecimal.ONE)).setScale(0, RoundingMode.HALF_UP);
+                    mergeLog.append(n.getCompanyName()).append("(").append(nodeTotal).append("×").append(mergeProfitRetention.add(BigDecimal.ONE)).append("=").append(calculated).append(") + ");
+                }
+                String logStr = mergeLog.toString();
+                logStr = logStr.substring(0, logStr.length() - 3);
+                logStr += " = " + mergedTotalAmount + "元";
+                logStr += "，合并件数=" + mergedItemCount + "，计算单价=" + mergedUnitPrice;
+                chain.getLogs().add(logStr);
                 
                 mergeNodes.add(mergeNode);
                 mergedQuantity += groupQuantity;
@@ -969,7 +1072,29 @@ public class ChainMatchService {
     private void connectToTransitionAndEnd(Chain chain, List<ChainNode> leafNodes, int nodeIdSeq,
                                           Map<String, CompanyInvoiceData> companyMap,
                                           ChainMatchRequest request) {
-        chain.getLogs().add("【汇聚阶段】共 " + leafNodes.size() + " 个叶子节点需要汇聚");
+        chain.getLogs().add("【汇聚到过渡/结尾公司】共 " + leafNodes.size() + " 个节点（无法继续匹配，直接流向过渡公司）");
+        
+        // 调试：打印所有流入节点的详细信息
+        System.out.println("\n=== 流入过渡公司的节点详情 ===");
+        System.out.println("节点总数: " + leafNodes.size());
+        int totalItemCount = 0;
+        BigDecimal totalAmount = BigDecimal.ZERO;
+        
+        for (ChainNode leaf : leafNodes) {
+            System.out.println("节点: " + leaf.getCompanyName() + 
+                    ", 开票量=" + leaf.getInvoiceQuantity() +
+                    ", 件数=" + leaf.getItemCount() +
+                    ", 单价=" + leaf.getUnitPrice() +
+                    ", 总金额=" + leaf.getTotalAmount() +
+                    ", 利润=" + leaf.getProfitRetention() +
+                    ", 匹配类型=" + leaf.getMatchType());
+            
+            totalItemCount += (leaf.getItemCount() != null ? leaf.getItemCount() : 0);
+            totalAmount = totalAmount.add(leaf.getTotalAmount() != null ? leaf.getTotalAmount() : BigDecimal.ZERO);
+        }
+        
+        System.out.println("流入节点汇总: 总件数=" + totalItemCount + ", 总金额(未加成)=" + totalAmount);
+        System.out.println("=================================\n");
         
         // 过渡公司1
         if (StringUtils.hasText(request.getTransitionCompany1()) && 
@@ -977,6 +1102,33 @@ public class ChainMatchService {
             CompanyInvoiceData trans1 = companyMap.get(request.getTransitionCompany1());
             ChainNode upstreamNode = leafNodes.isEmpty() ? null : leafNodes.get(0);
             ChainNode trans1Node = createNode(nodeIdSeq++, trans1, "FIREWALL", "FIREWALL", upstreamNode);
+            
+            // 过渡公司：先用过渡公司的利润留存计算每个流入节点的总金额，再相加
+            BigDecimal trans1ProfitRetention = trans1Node.getProfitRetention();
+            
+            // 计算汇聚后的件数（直接相加）
+            int aggregatedItemCount = leafNodes.stream()
+                    .mapToInt(n -> n.getItemCount() != null ? n.getItemCount() : 0)
+                    .sum();
+            
+            // 计算汇聚后的总金额：对每个流入节点的总金额进行加成后相加
+            BigDecimal aggregatedTotalAmount = leafNodes.stream()
+                    .map(n -> {
+                        BigDecimal nodeTotalAmount = n.getTotalAmount() != null ? n.getTotalAmount() : BigDecimal.ZERO;
+                        // 用过渡公司的利润留存计算加成后的总金额
+                        return nodeTotalAmount.multiply(trans1ProfitRetention.add(BigDecimal.ONE));
+                    })
+                    .reduce(BigDecimal.ZERO, BigDecimal::add)
+                    .setScale(0, RoundingMode.HALF_UP);
+            
+            // 更新过渡公司节点的件数和总金额
+            trans1Node.setItemCount(aggregatedItemCount);
+            trans1Node.setTotalAmount(aggregatedTotalAmount);
+            
+            // 重新计算单价：单价 = 总金额 / 件数
+            BigDecimal trans1UnitPrice = calculateUnitPrice(aggregatedTotalAmount, BigDecimal.valueOf(aggregatedItemCount));
+            trans1Node.setUnitPrice(trans1UnitPrice);
+            
             chain.getNodes().add(trans1Node);
             
             // 所有叶子节点连接到过渡公司1
@@ -984,7 +1136,25 @@ public class ChainMatchService {
                 chain.getEdges().add(createEdge(leaf.getNodeId(), trans1Node.getNodeId(), "FIREWALL"));
             }
             
-            chain.getLogs().add("所有叶子节点 → 过渡公司1: " + trans1.getCompanyName());
+            // 构建详细日志
+            StringBuilder transLog = new StringBuilder();
+            transLog.append("【过渡公司1】");
+            transLog.append(leafNodes.stream()
+                    .map(n -> n.getCompanyName() + "(" + n.getInvoiceQuantity() + "票)")
+                    .collect(Collectors.joining(" + ")));
+            transLog.append(" → ").append(trans1.getCompanyName());
+            transLog.append("（利润=").append(trans1ProfitRetention).append("）");
+            transLog.append("\n  计算过程：");
+            for (ChainNode n : leafNodes) {
+                BigDecimal nodeTotal = n.getTotalAmount() != null ? n.getTotalAmount() : BigDecimal.ZERO;
+                BigDecimal calculated = nodeTotal.multiply(trans1ProfitRetention.add(BigDecimal.ONE)).setScale(0, RoundingMode.HALF_UP);
+                transLog.append(n.getCompanyName()).append("(").append(nodeTotal).append("×").append(trans1ProfitRetention.add(BigDecimal.ONE)).append("=").append(calculated).append(") + ");
+            }
+            String logStr = transLog.toString();
+            logStr = logStr.substring(0, logStr.length() - 3);
+            logStr += " = " + aggregatedTotalAmount + "元，汇聚件数=" + aggregatedItemCount + "，计算单价=" + trans1UnitPrice;
+            chain.getLogs().add(logStr);
+            
             leafNodes.clear();
             leafNodes.add(trans1Node);
         }
@@ -995,13 +1165,58 @@ public class ChainMatchService {
             CompanyInvoiceData trans2 = companyMap.get(request.getTransitionCompany2());
             ChainNode upstreamNode = leafNodes.isEmpty() ? null : leafNodes.get(0);
             ChainNode trans2Node = createNode(nodeIdSeq++, trans2, "FIREWALL", "FIREWALL", upstreamNode);
+            
+            // 过渡公司2：先用过渡公司2的利润留存计算每个流入节点的总金额，再相加
+            BigDecimal trans2ProfitRetention = trans2Node.getProfitRetention();
+            
+            // 计算汇聚后的件数（直接相加）
+            int aggregatedItemCount = leafNodes.stream()
+                    .mapToInt(n -> n.getItemCount() != null ? n.getItemCount() : 0)
+                    .sum();
+            
+            // 计算汇聚后的总金额：对每个流入节点的总金额进行加成后相加
+            BigDecimal aggregatedTotalAmount = leafNodes.stream()
+                    .map(n -> {
+                        BigDecimal nodeTotalAmount = n.getTotalAmount() != null ? n.getTotalAmount() : BigDecimal.ZERO;
+                        // 用过渡公司的利润留存计算加成后的总金额
+                        return nodeTotalAmount.multiply(trans2ProfitRetention.add(BigDecimal.ONE));
+                    })
+                    .reduce(BigDecimal.ZERO, BigDecimal::add)
+                    .setScale(0, RoundingMode.HALF_UP);
+            
+            // 更新过渡公司节点的件数和总金额
+            trans2Node.setItemCount(aggregatedItemCount);
+            trans2Node.setTotalAmount(aggregatedTotalAmount);
+            
+            // 重新计算单价：单价 = 总金额 / 件数
+            BigDecimal trans2UnitPrice = calculateUnitPrice(aggregatedTotalAmount, BigDecimal.valueOf(aggregatedItemCount));
+            trans2Node.setUnitPrice(trans2UnitPrice);
+            
             chain.getNodes().add(trans2Node);
             
             for (ChainNode leaf : leafNodes) {
                 chain.getEdges().add(createEdge(leaf.getNodeId(), trans2Node.getNodeId(), "FIREWALL"));
             }
             
-            chain.getLogs().add("过渡公司1 → 过渡公司2: " + trans2.getCompanyName());
+            // 构建详细日志
+            StringBuilder transLog = new StringBuilder();
+            transLog.append("【过渡公司2】");
+            transLog.append(leafNodes.stream()
+                    .map(n -> n.getCompanyName() + "(" + n.getInvoiceQuantity() + "票)")
+                    .collect(Collectors.joining(" + ")));
+            transLog.append(" → ").append(trans2.getCompanyName());
+            transLog.append("（利润=").append(trans2ProfitRetention).append("）");
+            transLog.append("\n  计算过程：");
+            for (ChainNode n : leafNodes) {
+                BigDecimal nodeTotal = n.getTotalAmount() != null ? n.getTotalAmount() : BigDecimal.ZERO;
+                BigDecimal calculated = nodeTotal.multiply(trans2ProfitRetention.add(BigDecimal.ONE)).setScale(0, RoundingMode.HALF_UP);
+                transLog.append(n.getCompanyName()).append("(").append(nodeTotal).append("×").append(trans2ProfitRetention.add(BigDecimal.ONE)).append("=").append(calculated).append(") + ");
+            }
+            String logStr = transLog.toString();
+            logStr = logStr.substring(0, logStr.length() - 3);
+            logStr += " = " + aggregatedTotalAmount + "元，汇聚件数=" + aggregatedItemCount + "，计算单价=" + trans2UnitPrice;
+            chain.getLogs().add(logStr);
+            
             leafNodes.clear();
             leafNodes.add(trans2Node);
         }
@@ -1012,13 +1227,57 @@ public class ChainMatchService {
             CompanyInvoiceData endCompany = companyMap.get(request.getEndCompany());
             ChainNode upstreamNode = leafNodes.isEmpty() ? null : leafNodes.get(0);
             ChainNode endNode = createNode(nodeIdSeq++, endCompany, "END", "END", upstreamNode);
+            
+            // 结尾公司：先用结尾公司的利润留存计算每个流入节点的总金额，再相加
+            BigDecimal endProfitRetention = endNode.getProfitRetention();
+            
+            // 计算汇聚后的件数（直接相加）
+            int aggregatedItemCount = leafNodes.stream()
+                    .mapToInt(n -> n.getItemCount() != null ? n.getItemCount() : 0)
+                    .sum();
+            
+            // 计算汇聚后的总金额：对每个流入节点的总金额进行加成后相加
+            BigDecimal aggregatedTotalAmount = leafNodes.stream()
+                    .map(n -> {
+                        BigDecimal nodeTotalAmount = n.getTotalAmount() != null ? n.getTotalAmount() : BigDecimal.ZERO;
+                        // 用结尾公司的利润留存计算加成后的总金额
+                        return nodeTotalAmount.multiply(endProfitRetention.add(BigDecimal.ONE));
+                    })
+                    .reduce(BigDecimal.ZERO, BigDecimal::add)
+                    .setScale(0, RoundingMode.HALF_UP);
+            
+            // 更新结尾公司节点的件数和总金额
+            endNode.setItemCount(aggregatedItemCount);
+            endNode.setTotalAmount(aggregatedTotalAmount);
+            
+            // 重新计算单价：单价 = 总金额 / 件数
+            BigDecimal endUnitPrice = calculateUnitPrice(aggregatedTotalAmount, BigDecimal.valueOf(aggregatedItemCount));
+            endNode.setUnitPrice(endUnitPrice);
+            
             chain.getNodes().add(endNode);
             
             for (ChainNode leaf : leafNodes) {
                 chain.getEdges().add(createEdge(leaf.getNodeId(), endNode.getNodeId(), "END"));
             }
             
-            chain.getLogs().add("最终 → 结尾公司: " + endCompany.getCompanyName());
+            // 构建详细日志
+            StringBuilder endLog = new StringBuilder();
+            endLog.append("【结尾公司】");
+            endLog.append(leafNodes.stream()
+                    .map(n -> n.getCompanyName() + "(" + n.getInvoiceQuantity() + "票)")
+                    .collect(Collectors.joining(" + ")));
+            endLog.append(" → ").append(endCompany.getCompanyName());
+            endLog.append("（利润=").append(endProfitRetention).append("）");
+            endLog.append("\n  计算过程：");
+            for (ChainNode n : leafNodes) {
+                BigDecimal nodeTotal = n.getTotalAmount() != null ? n.getTotalAmount() : BigDecimal.ZERO;
+                BigDecimal calculated = nodeTotal.multiply(endProfitRetention.add(BigDecimal.ONE)).setScale(0, RoundingMode.HALF_UP);
+                endLog.append(n.getCompanyName()).append("(").append(nodeTotal).append("×").append(endProfitRetention.add(BigDecimal.ONE)).append("=").append(calculated).append(") + ");
+            }
+            String logStr = endLog.toString();
+            logStr = logStr.substring(0, logStr.length() - 3);
+            logStr += " = " + aggregatedTotalAmount + "元，汇聚件数=" + aggregatedItemCount + "，计算单价=" + endUnitPrice;
+            chain.getLogs().add(logStr);
         }
     }
 
@@ -1034,19 +1293,88 @@ public class ChainMatchService {
         node.setRole(role);
         node.setMatchType(matchType);
         node.setInvoiceQuantity(defaultInt(company.getInvoiceQuantity()));
-        node.setItemCount(defaultInt(company.getItemCount()));
         node.setProfitRetention(safeProfit(company.getProfitRetention()));
+        node.setProductName(company.getProductName());  // 设置品名
+        node.setProductModel(company.getProductModel());  // 设置产品型号
+        
+        // 调试日志：检查从数据库读取的产品信息
+        System.out.println("【创建节点】" + company.getCompanyName() + 
+                "，品名=" + company.getProductName() + 
+                "，产品型号=" + company.getProductModel());
 
         // 计算单价和总金额
         if (upstreamNode == null || "START".equals(role)) {
-            // 初始节点：使用数据库中的单价
+            // 初始节点：直接使用数据库中的值（元为单位），不进行计算
+            node.setItemCount(defaultInt(company.getItemCount()));
             node.setUnitPrice(BigDecimal.valueOf(defaultInt(company.getUnitPrice())));
-            node.setTotalAmount(calculateTotalAmount(
-                    node.getUnitPrice(), 
-                    BigDecimal.valueOf(node.getItemCount()), 
-                    node.getProfitRetention()));
+            // 直接使用数据库的总金额（元为单位）
+            Integer dbTotalAmount = defaultInt(company.getTotalAmount());
+            node.setTotalAmount(BigDecimal.valueOf(dbTotalAmount));
+            
+            System.out.println("【初始公司】" + company.getCompanyName() + 
+                    "：件数=" + node.getItemCount() + 
+                    "，单价=" + node.getUnitPrice() +
+                    "，总金额(元)=" + dbTotalAmount + " (数据库值)");
+        } else if ("FIREWALL".equals(matchType) || "END".equals(matchType)) {
+            // 过渡公司和结尾公司：不在这里计算，在 connectToTransitionAndEnd 中统一计算
+            // 只设置基础信息，件数和总金额会在汇聚时重新计算
+            node.setItemCount(0);  // 临时设置为0，后续会重新计算
+            node.setUnitPrice(BigDecimal.ZERO);
+            node.setTotalAmount(BigDecimal.ZERO);
+            
+            System.out.println("【过渡/结尾公司】" + company.getCompanyName() + 
+                    "：等待汇聚计算件数和总金额");
+        } else if ("SPLIT".equals(matchType) || "SPLIT_MATCH".equals(matchType)) {
+            // 拆分匹配：按开票量比例分配件数和总金额
+            Integer upstreamInvoiceQty = upstreamNode.getInvoiceQuantity();
+            Integer downstreamInvoiceQty = node.getInvoiceQuantity();
+            
+            if (upstreamInvoiceQty != null && upstreamInvoiceQty > 0 && downstreamInvoiceQty != null) {
+                // 计算比例
+                BigDecimal ratio = BigDecimal.valueOf(downstreamInvoiceQty)
+                        .divide(BigDecimal.valueOf(upstreamInvoiceQty), 6, RoundingMode.HALF_UP);
+                
+                // 按比例分配件数
+                Integer allocatedItemCount = BigDecimal.valueOf(upstreamNode.getItemCount())
+                        .multiply(ratio)
+                        .setScale(0, RoundingMode.HALF_UP)
+                        .intValue();
+                node.setItemCount(allocatedItemCount);
+                
+                // 按比例分配基础总金额
+                BigDecimal allocatedBaseTotalAmount = upstreamNode.getTotalAmount()
+                        .multiply(ratio)
+                        .setScale(0, RoundingMode.HALF_UP);
+                
+                // 用分配后的件数计算下游总金额
+                // 下游总金额 = (下游件数 × 上游单价 × 下游利润留存) + (下游件数 × 上游单价)
+                BigDecimal downstreamTotalAmount = calculateTotalAmount(
+                        upstreamNode.getUnitPrice(),
+                        BigDecimal.valueOf(allocatedItemCount),
+                        node.getProfitRetention());
+                node.setTotalAmount(downstreamTotalAmount);
+                
+                // 下游单价 = 下游总金额 / 下游件数
+                BigDecimal downstreamUnitPrice = calculateUnitPrice(
+                        downstreamTotalAmount, 
+                        BigDecimal.valueOf(allocatedItemCount));
+                node.setUnitPrice(downstreamUnitPrice);
+                
+                System.out.println("【拆分比例分配】" + company.getCompanyName() + 
+                        "：比例=" + ratio + 
+                        "，分配件数=" + allocatedItemCount + 
+                        "，分配总金额(元)=" + downstreamTotalAmount +
+                        "，计算单价=" + downstreamUnitPrice);
+            } else {
+                // 开票量为空或为0，使用数据库原始值
+                node.setItemCount(defaultInt(company.getItemCount()));
+                node.setUnitPrice(BigDecimal.valueOf(defaultInt(company.getUnitPrice())));
+                node.setTotalAmount(BigDecimal.ZERO);
+            }
         } else {
-            // 下游节点：根据上游计算
+            // 等额匹配或其他：正常计算（不按比例分配）
+            node.setItemCount(defaultInt(company.getItemCount()));
+            
             // 下游总金额 = 上游单价 × 上游件数 × (上游利润留存 + 1)
             BigDecimal downstreamTotalAmount = calculateTotalAmount(
                     upstreamNode.getUnitPrice(),
@@ -1065,9 +1393,9 @@ public class ChainMatchService {
     }
 
     /**
-     * 计算总金额
+     * 计算总金额（单位：元）
      * 公式：总金额 = 单价 × 件数 × (利润留存 + 1)
-     * 结果四舍五入为整数
+     * 结果四舍五入为整数（单位：元）
      */
     private BigDecimal calculateTotalAmount(BigDecimal unitPrice, BigDecimal itemCount, BigDecimal profitRetention) {
         BigDecimal base = unitPrice.multiply(itemCount);
@@ -1076,9 +1404,13 @@ public class ChainMatchService {
     }
 
     /**
-     * 计算单价
-     * 公式：单价 = 总金额 / 件数
+     * 计算单价（单位：元/件）
+     * 公式：单价 = 总金额(元) / 件数
      * 结果四舍五入为整数
+     * 
+     * @param totalAmount 总金额（元为单位）
+     * @param itemCount 件数
+     * @return 单价（元/件）
      */
     private BigDecimal calculateUnitPrice(BigDecimal totalAmount, BigDecimal itemCount) {
         if (itemCount.compareTo(BigDecimal.ZERO) == 0) {
@@ -1127,7 +1459,7 @@ public class ChainMatchService {
     }
 
     /**
-     * 查找等额匹配的公司
+     * 查找等额匹配的公司（允许±5%容差）
      */
     private List<CompanyInvoiceData> findEqualMatches(List<CompanyInvoiceData> pool, 
                                                      Set<Integer> usedIds, 
@@ -1136,9 +1468,15 @@ public class ChainMatchService {
             return Collections.emptyList();
         }
         
+        // 计算容差范围（±5%）
+        double tolerance = targetQuantity * MATCH_TOLERANCE;
+        int lowerBound = (int) Math.floor(targetQuantity - tolerance);  // 下界：95%
+        int upperBound = (int) Math.ceil(targetQuantity + tolerance);   // 上界：105%
+        
         return pool.stream()
                 .filter(c -> !usedIds.contains(c.getId()))
-                .filter(c -> targetQuantity.equals(c.getInvoiceQuantity()))
+                .filter(c -> c.getInvoiceQuantity() != null)
+                .filter(c -> c.getInvoiceQuantity() >= lowerBound && c.getInvoiceQuantity() <= upperBound)
                 .collect(Collectors.toList());
     }
 
@@ -1293,6 +1631,22 @@ public class ChainMatchService {
     private Integer defaultInt(Integer value) {
         return value != null ? value : 0;
     }
+    
+    /**
+     * 判断两个开票量是否在容差范围内（±5%）
+     * 例如：target=100，则candidate在95-105范围内都返回true
+     */
+    private boolean isWithinTolerance(Integer candidateQty, Integer targetQty) {
+        if (candidateQty == null || targetQty == null || targetQty == 0) {
+            return false;
+        }
+        
+        double tolerance = targetQty * MATCH_TOLERANCE;
+        int lowerBound = (int) Math.floor(targetQty - tolerance);
+        int upperBound = (int) Math.ceil(targetQty + tolerance);
+        
+        return candidateQty >= lowerBound && candidateQty <= upperBound;
+    }
 
     /**
      * 待处理节点
@@ -1357,9 +1711,16 @@ public class ChainMatchService {
                 record.setTotalPrice(toNode.getTotalAmount() != null ? toNode.getTotalAmount() : BigDecimal.ZERO);
                 record.setAmount(toNode.getTotalAmount() != null ? toNode.getTotalAmount() : BigDecimal.ZERO);
                 record.setProfit(toNode.getProfitRetention() != null ? toNode.getProfitRetention() : BigDecimal.ZERO);
+                record.setProductName(toNode.getProductName());  // 设置品名
+                record.setProductModel(toNode.getProductModel());  // 设置产品型号
                 record.setBizDate(LocalDate.now());
                 record.setCreatedAt(LocalDateTime.now());
                 record.setUpdatedAt(LocalDateTime.now());
+
+                // 调试日志：检查产品型号是否有值
+                System.out.println("【导入记录】" + toNode.getCompanyName() + 
+                        "，品名=" + toNode.getProductName() + 
+                        "，产品型号=" + toNode.getProductModel());
 
                 schedulingCompanyMapper.insert(record);
                 importedCount++;

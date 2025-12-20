@@ -20,6 +20,7 @@ public class CompanyInvoiceData {
     private Integer itemCount;
     private Integer unitPrice;
     private String productName;
+    private String productModel;
     private Integer totalAmount;
     private BigDecimal markupRate;
     private LocalDateTime createTime;
@@ -116,6 +117,14 @@ public class CompanyInvoiceData {
 
     public void setProductName(String productName) {
         this.productName = productName;
+    }
+
+    public String getProductModel() {
+        return productModel;
+    }
+
+    public void setProductModel(String productModel) {
+        this.productModel = productModel;
     }
 
     public Integer getTotalAmount() {

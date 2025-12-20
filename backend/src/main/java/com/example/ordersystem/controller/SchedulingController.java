@@ -68,10 +68,12 @@ public class SchedulingController {
             @Parameter(description = "下游名称（模糊查询）")
             @RequestParam(required = false) String partnerCompany,
             @Parameter(description = "类目（精确匹配）")
-            @RequestParam(required = false) String category
+            @RequestParam(required = false) String category,
+            @Parameter(description = "品名（精确匹配）")
+            @RequestParam(required = false) String productName
     ) {
         Page<SchedulingRecordVO> pageResult = schedulingService.getChainRecords(
-                serverCode, chainCode, page, pageSize, mainCompany, partnerCompany, category
+                serverCode, chainCode, page, pageSize, mainCompany, partnerCompany, category, productName
         );
         
         PageResult<SchedulingRecordVO> result = new PageResult<>(
@@ -114,6 +116,21 @@ public class SchedulingController {
     ) {
         List<String> categories = schedulingService.getCategories(serverCode, chainCode);
         return Result.success(categories);
+    }
+
+    /**
+     * 批量更新产品型号
+     */
+    @PostMapping("/update-product-model")
+    @Operation(summary = "批量更新产品型号", description = "根据品名批量更新scheduling_company表的产品型号")
+    public Result<Integer> updateProductModel(
+            @Parameter(description = "品名", required = true)
+            @RequestParam String productName,
+            @Parameter(description = "产品型号", required = true)
+            @RequestParam String productModel
+    ) {
+        int updateCount = schedulingService.updateProductModelByProductName(productName, productModel);
+        return Result.success(updateCount);
     }
 
     /**

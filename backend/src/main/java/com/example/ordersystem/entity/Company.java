@@ -89,6 +89,8 @@ public class Company implements Serializable {
     @TableField("product_name")
     private String product_name;
 
+    @TableField("product_model")
+    private String product_model;
 
     @TableField("markup_rate")
     private String markup_rate;

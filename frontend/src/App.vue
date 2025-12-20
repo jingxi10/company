@@ -112,6 +112,11 @@
             <el-icon><MagicStick /></el-icon>
             <span>自动排公司</span>
           </el-menu-item>
+          
+          <el-menu-item index="/contract-management">
+            <el-icon><Document /></el-icon>
+            <span>合同管理</span>
+          </el-menu-item>
         </el-menu>
       </el-aside>
 
@@ -163,6 +168,8 @@ const breadcrumbItems = computed(() => {
     items.push('排单公司管理')
   } else if (path.startsWith('/auto-match')) {
     items.push('自动排公司')
+  } else if (path.startsWith('/contract-management')) {
+    items.push('合同管理')
   }
   
   return items
@@ -182,6 +189,8 @@ watch(() => route.path, (newPath) => {
     activeMenu.value = '/scheduling-company-management'
   } else if (newPath.startsWith('/auto-match')) {
     activeMenu.value = '/auto-match'
+  } else if (newPath.startsWith('/contract-management')) {
+    activeMenu.value = '/contract-management'
   }
 }, { immediate: true })
 

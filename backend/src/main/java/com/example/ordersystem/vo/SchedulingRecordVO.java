@@ -54,6 +54,12 @@ public class SchedulingRecordVO implements Serializable {
     @Schema(description = "类目")
     private String category;
 
+    @Schema(description = "品名")
+    private String productName;
+
+    @Schema(description = "产品型号")
+    private String productModel;
+
     @Schema(description = "备注")
     private String remark;
 

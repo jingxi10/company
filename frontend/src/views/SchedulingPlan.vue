@@ -3,7 +3,12 @@
     <el-card>
       <template #header>
         <div class="card-header">
-          <span class="title">排单计划表</span>
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <span class="title">排单计划表</span>
+            <el-tag v-if="filters.productName" type="success" size="small">
+              筛选品名: {{ filters.productName }}
+            </el-tag>
+          </div>
           <div class="header-info">
             <el-button 
               type="success" 
@@ -90,6 +95,19 @@
           />
         </el-select>
 
+        <el-input
+          v-model="filters.productName"
+          placeholder="请输入品名"
+          clearable
+          style="width: 180px"
+          @input="handleFilter"
+          @clear="handleFilter"
+        >
+          <template #prefix>
+            <el-icon><Search /></el-icon>
+          </template>
+        </el-input>
+
         <el-button @click="handleReset">重置</el-button>
       </div>
 
@@ -123,6 +141,18 @@
           </template>
         </el-table-column>
         <el-table-column prop="category" label="类目" width="150" />
+        <el-table-column prop="productName" label="品名" width="150">
+          <template #default="{ row }">
+            <el-tag v-if="row.productName" type="primary" size="small">{{ row.productName }}</el-tag>
+            <span v-else style="color: #909399;">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="productModel" label="产品型号" width="200">
+          <template #default="{ row }">
+            <span v-if="row.productModel" style="color: #606266;">{{ row.productModel }}</span>
+            <span v-else style="color: #909399;">-</span>
+          </template>
+        </el-table-column>
         <el-table-column prop="bizDate" label="业务日期" width="120">
           <template #default="{ row }">
             {{ formatDate(row.bizDate) }}
@@ -133,6 +163,18 @@
             <div class="remark-cell" :class="{ 'has-content': row.remark }">
               {{ row.remark || '无' }}
             </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="120" fixed="right">
+          <template #default="{ row }">
+            <el-button
+              type="primary"
+              size="small"
+              :loading="row._generating"
+              @click="handleGenerateSingleContract(row)"
+            >
+              生成合同
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -194,7 +236,8 @@ const selectedChainCode = ref('')
 const filters = reactive({
   mainCompany: '',
   partnerCompany: '',
-  category: ''
+  category: '',
+  productName: ''  // 品名筛选
 })
 
 // 类目列表
@@ -297,7 +340,8 @@ const fetchRecords = async () => {
       pageSize: pageSize.value,
       mainCompany: filters.mainCompany || '',
       partnerCompany: filters.partnerCompany || '',
-      category: filters.category || ''
+      category: filters.category || '',
+      productName: filters.productName || ''  // 品名筛选
     }
     console.log('查询排单计划表数据:', {
       serverCode: serverCode.value,
@@ -347,6 +391,7 @@ const handleReset = () => {
   filters.mainCompany = ''
   filters.partnerCompany = ''
   filters.category = ''
+  filters.productName = ''
   currentPage.value = 1
   fetchRecords()
 }
@@ -377,6 +422,20 @@ watch(selectedChainCode, (newChainCode) => {
     fetchRecords()
   }
 }, { immediate: false })
+
+// 监听URL查询参数变化（从合同管理页面跳转过来时）
+watch(() => route.query.productName, (newProductName) => {
+  console.log('检测到品名参数变化:', newProductName)
+  if (newProductName) {
+    filters.productName = newProductName
+    // 如果已经选中了链条，立即刷新数据
+    if (selectedChainCode.value) {
+      console.log('立即刷新数据，应用品名筛选:', newProductName)
+      currentPage.value = 1  // 重置到第一页
+      fetchRecords()
+    }
+  }
+}, { immediate: true })
 
 // 查看链条
 const handleViewChain = () => {
@@ -467,10 +526,70 @@ const handleGenerateContracts = async () => {
   }
 }
 
+// 生成单个合同
+const handleGenerateSingleContract = async (row) => {
+  if (!row.id) {
+    ElMessage.error('记录ID不存在')
+    return
+  }
+
+  try {
+    // 设置当前行的加载状态
+    row._generating = true
+    
+    // 调用后端接口生成合同
+    const response = await fetch(`/api/contract/generate-single/${row.id}`, {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json'
+      }
+    })
+
+    if (!response.ok) {
+      throw new Error('生成合同失败')
+    }
+
+    // 获取文件名
+    const contentDisposition = response.headers.get('Content-Disposition')
+    let fileName = `合同_${row.mainCompany}_${row.partnerCompany}.xlsx`
+    if (contentDisposition) {
+      const matches = /filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/.exec(contentDisposition)
+      if (matches && matches[1]) {
+        fileName = decodeURIComponent(matches[1].replace(/['"]/g, ''))
+      }
+    }
+
+    // 下载文件
+    const blob = await response.blob()
+    const url = window.URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = fileName
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    window.URL.revokeObjectURL(url)
+
+    ElMessage.success('合同生成成功')
+  } catch (error) {
+    console.error('生成合同失败:', error)
+    ElMessage.error(error.message || '生成合同失败')
+  } finally {
+    row._generating = false
+  }
+}
+
 // 初始化
-onMounted(() => {
-  fetchServers()
-  fetchChains()
+onMounted(async () => {
+  // 检查是否有品名筛选参数（从合同管理页面跳转过来）
+  if (route.query.productName) {
+    filters.productName = route.query.productName
+    console.log('从合同管理跳转，将自动筛选品名:', filters.productName)
+  }
+  
+  // fetchChains 会自动选中第一个链条并触发 fetchRecords，此时会应用上面设置的筛选条件
+  await fetchServers()
+  await fetchChains()
 })
 </script>
 

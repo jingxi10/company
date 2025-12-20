@@ -94,6 +94,18 @@ public class SchedulingCompany implements Serializable {
     private String category;
 
     /**
+     * 品名
+     */
+    @TableField("product_name")
+    private String productName;
+
+    /**
+     * 产品型号
+     */
+    @TableField("product_model")
+    private String productModel;
+
+    /**
      * 备注
      */
     @TableField("remark")

@@ -170,6 +170,8 @@ public class ChainMatchModels {
         private BigDecimal profitRetention = BigDecimal.ZERO; // 利润留存（数据库固定）
         private BigDecimal unitPrice = BigDecimal.ZERO;       // 单价（计算得出）
         private BigDecimal totalAmount = BigDecimal.ZERO;     // 总金额（计算得出）
+        private String productName;       // 品名
+        private String productModel;      // 产品型号
 
         public int getNodeId() {
             return nodeId;
@@ -249,6 +251,22 @@ public class ChainMatchModels {
 
         public void setTotalAmount(BigDecimal totalAmount) {
             this.totalAmount = totalAmount;
+        }
+
+        public String getProductName() {
+            return productName;
+        }
+
+        public void setProductName(String productName) {
+            this.productName = productName;
+        }
+
+        public String getProductModel() {
+            return productModel;
+        }
+
+        public void setProductModel(String productModel) {
+            this.productModel = productModel;
         }
     }
 

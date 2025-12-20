@@ -2,6 +2,8 @@ package com.example.ordersystem.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.example.ordersystem.common.ServerContractTemplateFiller;
+import com.example.ordersystem.dao.CompanyInvoiceDataDao;
+import com.example.ordersystem.entity.CompanyInvoiceData;
 import com.example.ordersystem.entity.SchedulingCompany;
 import com.example.ordersystem.mapper.SchedulingCompanyMapper;
 import lombok.RequiredArgsConstructor;
@@ -28,6 +30,7 @@ import java.util.zip.ZipOutputStream;
 public class ContractGenerateService {
 
     private final SchedulingCompanyMapper schedulingCompanyMapper;
+    private final CompanyInvoiceDataDao companyInvoiceDataDao;
 
     @Value("${contract.template.path:classpath:template/服务器合同模板.xlsx}")
     private String templatePath;
@@ -124,9 +127,18 @@ public class ContractGenerateService {
         filler.setPRODUCT_TOTAL_PRICE(record.getTotalPrice() != null ? record.getTotalPrice().doubleValue() : 0);
         filler.setDATE(currentDate);
 
-        // 设置类目作为产品名称（如果有）
-        if (record.getCategory() != null && !record.getCategory().isEmpty()) {
+        // 品名优先，其次回退类目
+        if (record.getProductName() != null && !record.getProductName().isEmpty()) {
+            filler.setPRODUCTNAME(record.getProductName());
+        } else if (record.getCategory() != null && !record.getCategory().isEmpty()) {
             filler.setPRODUCTNAME(record.getCategory());
+        }
+
+        // 产品型号（可为空则写空字符串）
+        if (record.getProductModel() != null) {
+            filler.setPRODUCTMODEL(record.getProductModel());
+        } else {
+            filler.setPRODUCTMODEL("");
         }
 
         // 生成合同编号
@@ -220,5 +232,72 @@ public class ContractGenerateService {
             case "chain_c": return "链条C";
             default: return chainCode;
         }
+    }
+
+    /**
+     * 获取所有不同的产品名称
+     * @return 产品名称列表（去重）
+     */
+    public List<String> getDistinctProductNames() {
+        log.info("开始获取所有不同的产品名称");
+        
+        try {
+            // 从排单计划表获取产品名称（按排单结果为准）
+            List<SchedulingCompany> allScheduling = schedulingCompanyMapper.selectList(new LambdaQueryWrapper<>());
+
+            Set<String> productNameSet = new HashSet<>();
+            for (SchedulingCompany sc : allScheduling) {
+                String productName = sc.getProductName();
+                if (productName != null && !productName.trim().isEmpty()) {
+                    productNameSet.add(productName.trim());
+                }
+            }
+
+            List<String> productNames = new ArrayList<>(productNameSet);
+            productNames.sort(String::compareTo);
+
+            log.info("成功获取 {} 个不同的产品名称（来源：scheduling_company）", productNames.size());
+            return productNames;
+
+        } catch (Exception e) {
+            log.error("获取产品名称失败", e);
+            return new ArrayList<>();
+        }
+    }
+
+    /**
+     * 生成单个合同
+     * @param recordId 记录ID
+     * @return 包含文件路径和文件名的Map
+     */
+    public Map<String, Object> generateSingleContract(Long recordId) throws IOException {
+        log.info("开始为记录ID {} 生成单个合同", recordId);
+        
+        // 查询记录
+        SchedulingCompany record = schedulingCompanyMapper.selectById(recordId);
+        if (record == null) {
+            throw new RuntimeException("记录不存在，ID: " + recordId);
+        }
+        
+        // 创建输出目录
+        Path outputDir = Paths.get(outputPath, "single");
+        if (!Files.exists(outputDir)) {
+            Files.createDirectories(outputDir);
+        }
+        
+        // 获取当前日期
+        SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy年MM月dd日");
+        String currentDate = dateFormat.format(new Date());
+        
+        // 生成合同
+        String fileName = generateContractForRecord(record, outputDir, currentDate);
+        String filePath = outputDir.resolve(fileName).toString();
+        
+        log.info("单个合同生成完成: {}", fileName);
+        
+        Map<String, Object> result = new HashMap<>();
+        result.put("fileName", fileName);
+        result.put("filePath", filePath);
+        return result;
     }
 }

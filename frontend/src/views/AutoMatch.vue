@@ -141,7 +141,12 @@
       <!-- 匹配结果 - 链条展示 -->
       <div class="match-results" v-if="chainResults.length > 0">
         <div class="section-header">
-          <h3 class="section-title">匹配结果</h3>
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px;">
+            <h3 class="section-title" style="margin-bottom: 0;">匹配结果</h3>
+            <el-button type="primary" @click="exportAllChainsImage" :loading="exportingImage" size="large">
+              一键导出所有链条图片
+            </el-button>
+          </div>
           <el-alert
             type="success"
             :closable="false"
@@ -224,6 +229,52 @@
         style="margin-top: 40px"
       />
     </el-card>
+
+    <!-- 隐藏的导出容器：用于导出所有链条 -->
+    <div 
+      v-if="exportingImage" 
+      ref="exportContainer" 
+      class="export-container export-mode"
+      style="position: fixed; left: -9999px; top: 0; background: white; padding: 40px; width: 1600px; overflow: visible; height: auto;"
+    >
+      <div 
+        v-for="(chain, index) in chainResults" 
+        :key="'export-' + index" 
+        style="margin-bottom: 60px; page-break-inside: avoid; overflow: visible;"
+      >
+        <div style="margin-bottom: 20px; padding: 20px; background: #f5f7fa; border-radius: 8px;">
+          <h2 style="margin: 0 0 15px 0; color: #303133; font-size: 24px;">链条 {{ index + 1 }}</h2>
+          <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 15px; font-size: 14px;">
+            <div>
+              <span style="color: #909399;">节点数：</span>
+              <strong style="color: #303133;">{{ chain.nodes.length }}</strong>
+            </div>
+            <div>
+              <span style="color: #909399;">累计利润留存：</span>
+              <strong style="color: #409eff;">{{ chain.cumulativeProfitRetention }}</strong>
+            </div>
+            <div>
+              <span style="color: #909399;">终止原因：</span>
+              <strong :style="{color: getTerminationColor(chain.terminationReason)}">
+                {{ getTerminationLabel(chain.terminationReason) }}
+              </strong>
+            </div>
+            <div>
+              <span style="color: #909399;">日志条数：</span>
+              <strong style="color: #303133;">{{ chain.logs?.length || 0 }}</strong>
+            </div>
+          </div>
+        </div>
+        <div style="background: white; border-radius: 4px; padding: 20px; overflow: visible; min-height: 500px;">
+          <ChainMindMapV2 
+            :chainData="{ ...chain, chainIndex: index + 1 }" 
+            :transitionCompany1="getCompanyById(selectedCompanies.transitionCompany1)"
+            :transitionCompany2="getCompanyById(selectedCompanies.transitionCompany2)"
+            :endCompany="getCompanyById(selectedCompanies.endCompany)"
+          />
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -234,6 +285,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { MagicStick, Upload, Delete } from '@element-plus/icons-vue'
 import { autoMatchCompanies, importToSchedulingPlan, getCompaniesFromOrderPlan } from '@/api/autoMatch'
 import ChainMindMapV2 from '@/components/ChainMindMapV2.vue'
+import html2canvas from 'html2canvas'
 
 // localStorage的key
 const STORAGE_KEY = 'auto_match_results'
@@ -242,6 +294,7 @@ const STORAGE_KEY_CHAINS = 'auto_match_chain_results'
 const router = useRouter()
 const matching = ref(false)
 const importing = ref(false)
+const exportingImage = ref(false)
 const matchResults = ref([])
 const chainResults = ref([]) // 新增：链条结果
 const activeChainTab = ref('chain-0') // 当前激活的链条标签
@@ -253,6 +306,7 @@ const selectedCompanies = ref({
   transitionCompany2: null, // 过渡公司2
   endCompany: null // 结尾公司
 })
+const exportContainer = ref(null) // 导出容器引用
 
 // 计算总使用公司数
 const totalCompaniesUsed = computed(() => {
@@ -376,6 +430,107 @@ const selectedProfitThreshold = ref(0.2) // 默认0.2
 
 // 已使用的公司ID集合
 const usedCompanyIds = ref(new Set())
+
+// 获取终止原因颜色
+const getTerminationColor = (reason) => {
+  const colorMap = {
+    'PROFIT_LIMIT': '#67c23a',
+    'NO_MATCH': '#e6a23c',
+    'COMPLETED': '#67c23a',
+    'NO_COMPANY': '#909399'
+  }
+  return colorMap[reason] || '#303133'
+}
+
+// 导出所有链条图片（合并为一张长图）
+const exportAllChainsImage = async () => {
+  if (chainResults.value.length === 0) {
+    ElMessage.warning('暂无链条数据')
+    return
+  }
+
+  exportingImage.value = true
+  
+  try {
+    ElMessage.info('正在生成所有链条图片，请稍候...')
+    
+    // 等待DOM更新，确保隐藏容器渲染完成
+    // 增加等待时间，让组件完全展开并渲染连接线
+    await new Promise(resolve => setTimeout(resolve, 3000))
+    
+    const container = exportContainer.value
+    if (!container) {
+      ElMessage.error('未找到导出容器')
+      exportingImage.value = false
+      return
+    }
+
+    // 强制重新布局
+    container.style.display = 'none'
+    await new Promise(resolve => setTimeout(resolve, 100))
+    container.style.display = 'block'
+    await new Promise(resolve => setTimeout(resolve, 500))
+
+    // 打印容器尺寸信息，用于调试
+    console.log('导出容器尺寸:', {
+      scrollWidth: container.scrollWidth,
+      scrollHeight: container.scrollHeight,
+      offsetWidth: container.offsetWidth,
+      offsetHeight: container.offsetHeight,
+      clientHeight: container.clientHeight
+    })
+
+    // 检查是否有内容
+    if (container.scrollHeight === 0) {
+      console.error('容器高度为0，可能渲染失败')
+      ElMessage.error('内容渲染失败，请重试')
+      exportingImage.value = false
+      return
+    }
+
+    // 使用 html2canvas 将DOM转换为canvas
+    const canvas = await html2canvas(container, {
+      backgroundColor: '#ffffff',
+      scale: 2, // 提高清晰度
+      useCORS: true, // 允许跨域图片
+      logging: true, // 开启日志，便于调试
+      width: container.scrollWidth,
+      height: container.scrollHeight,
+      windowWidth: container.scrollWidth,
+      windowHeight: container.scrollHeight,
+      scrollX: 0,
+      scrollY: 0,
+      x: 0,
+      y: 0,
+      allowTaint: true // 允许跨域图片
+    })
+
+    console.log('Canvas 尺寸:', {
+      width: canvas.width,
+      height: canvas.height
+    })
+
+    // 将canvas转换为图片并下载
+    canvas.toBlob((blob) => {
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      const timestamp = new Date().toISOString().slice(0, 19).replace(/:/g, '-')
+      link.download = `所有链条_${timestamp}.png`
+      link.href = url
+      link.click()
+      
+      // 释放URL对象
+      URL.revokeObjectURL(url)
+      
+      ElMessage.success(`成功导出 ${chainResults.value.length} 条链条图片！`)
+    }, 'image/png')
+  } catch (error) {
+    console.error('导出图片失败:', error)
+    ElMessage.error('导出图片失败: ' + error.message)
+  } finally {
+    exportingImage.value = false
+  }
+}
 
 // 自动匹配 - 生成单条链条
 const handleAutoMatch = async () => {
@@ -743,6 +898,62 @@ const handleClearData = async () => {
   border-radius: 4px;
   padding: 20px;
   margin-top: 20px;
+}
+
+/* 导出容器样式 */
+.export-container {
+  min-width: 1600px;
+  max-width: 1600px;
+}
+
+/* 导出模式：移除所有高度和滚动限制，让内容完全展开 */
+.export-mode :deep(.tree-scroll) {
+  overflow: visible !important;
+  max-height: none !important;
+  min-height: auto !important;
+  height: auto !important;
+}
+
+.export-mode :deep(.tree-container) {
+  overflow: visible !important;
+  max-height: none !important;
+}
+
+.export-mode :deep(.tree-content) {
+  overflow: visible !important;
+  max-height: none !important;
+  height: auto !important;
+}
+
+.export-mode :deep(.chain-mindmap-v2) {
+  overflow: visible !important;
+  max-height: none !important;
+  min-height: auto !important;
+}
+
+/* 确保SVG连接线层也能正确显示 */
+.export-mode :deep(.connections-layer) {
+  overflow: visible !important;
+  max-height: none !important;
+}
+
+/* 确保levels-container也不受限制 */
+.export-mode :deep(.levels-container) {
+  overflow: visible !important;
+  max-height: none !important;
+}
+
+/* 确保level-column也不受限制 */
+.export-mode :deep(.level-column) {
+  overflow: visible !important;
+  max-height: none !important;
+}
+
+/* 移除mindmap-container的高度限制 */
+.export-mode :deep(.mindmap-container) {
+  overflow: visible !important;
+  max-height: none !important;
+  min-height: auto !important;
 }
 </style>
 

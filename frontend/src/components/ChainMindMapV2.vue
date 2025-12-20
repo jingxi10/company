@@ -56,8 +56,11 @@
                   <div class="node-inner">
                     <div class="company-name">{{ node.companyName }}</div>
                     <div class="node-info">
+                      <div class="info-item">开票量: {{ node.invoiceQuantity }}</div>
                       <div class="info-item">件数: {{ node.itemCount }}</div>
                       <div class="info-item">利润: {{ node.profitRetention }}</div>
+                      <div class="info-item highlight">单价: {{ formatNumber(node.unitPrice) }}</div>
+                      <div class="info-item highlight">总额: {{ formatTotalAmount(node.totalAmount) }}</div>
                     </div>
                     <el-tag size="small" :type="getTagType(node)" class="node-tag">{{ getTagLabel(node) }}</el-tag>
                   </div>
@@ -91,7 +94,7 @@
                       <div class="info-item">开票量: {{ node.invoiceQuantity }}</div>
                       <div class="info-item">利润: {{ node.profitRetention }}</div>
                       <div class="info-item highlight">单价: {{ formatNumber(node.unitPrice) }}</div>
-                      <div class="info-item highlight">总额: {{ formatNumber(node.totalAmount) }}</div>
+                      <div class="info-item highlight">总额: {{ formatTotalAmount(node.totalAmount) }}</div>
                     </div>
                     <el-tag size="small" :type="getTagType(node)" class="node-tag">{{ getTagLabel(node) }}</el-tag>
                   </div>
@@ -112,7 +115,10 @@
                     <div class="company-name">{{ transition1NodeInChain.companyName }}</div>
                     <div class="node-info">
                       <div class="info-item">开票量: {{ transition1NodeInChain.invoiceQuantity }}</div>
+                      <div class="info-item">件数: {{ transition1NodeInChain.itemCount }}</div>
                       <div class="info-item">利润: {{ transition1NodeInChain.profitRetention }}</div>
+                      <div class="info-item highlight">单价: {{ formatNumber(transition1NodeInChain.unitPrice) }}</div>
+                      <div class="info-item highlight">总额: {{ formatTotalAmount(transition1NodeInChain.totalAmount) }}</div>
                     </div>
                     <el-tag size="small" type="warning" class="node-tag">过渡1</el-tag>
                   </div>
@@ -129,7 +135,10 @@
                     <div class="company-name">{{ transition2NodeInChain.companyName }}</div>
                     <div class="node-info">
                       <div class="info-item">开票量: {{ transition2NodeInChain.invoiceQuantity }}</div>
+                      <div class="info-item">件数: {{ transition2NodeInChain.itemCount }}</div>
                       <div class="info-item">利润: {{ transition2NodeInChain.profitRetention }}</div>
+                      <div class="info-item highlight">单价: {{ formatNumber(transition2NodeInChain.unitPrice) }}</div>
+                      <div class="info-item highlight">总额: {{ formatTotalAmount(transition2NodeInChain.totalAmount) }}</div>
                     </div>
                     <el-tag size="small" type="warning" class="node-tag">过渡2</el-tag>
                   </div>
@@ -146,7 +155,10 @@
                     <div class="company-name">{{ endNodeInChain.companyName }}</div>
                     <div class="node-info">
                       <div class="info-item">开票量: {{ endNodeInChain.invoiceQuantity }}</div>
+                      <div class="info-item">件数: {{ endNodeInChain.itemCount }}</div>
                       <div class="info-item">利润: {{ endNodeInChain.profitRetention }}</div>
+                      <div class="info-item highlight">单价: {{ formatNumber(endNodeInChain.unitPrice) }}</div>
+                      <div class="info-item highlight">总额: {{ formatTotalAmount(endNodeInChain.totalAmount) }}</div>
                     </div>
                     <el-tag size="small" type="danger" class="node-tag">结束</el-tag>
                   </div>
@@ -181,7 +193,7 @@
             <span class="highlight-value">{{ formatNumber(selectedNode.unitPrice) }}</span>
           </el-descriptions-item>
           <el-descriptions-item label="总金额">
-            <span class="highlight-value">{{ formatNumber(selectedNode.totalAmount) }}</span>
+            <span class="highlight-value">{{ formatTotalAmount(selectedNode.totalAmount) }}</span>
           </el-descriptions-item>
         </el-descriptions>
 
@@ -527,15 +539,24 @@ const getCalculationDetails = (node) => {
 }
 
 // 格式化数字为整数（四舍五入）
+// 注意：总金额需要从万转换为个位数（乘以10000）
 const formatNumber = (v) => (v == null ? '0' : Math.round(parseFloat(v)))
 
+// 格式化总金额：显示个位数（元），添加千位分隔符
+const formatTotalAmount = (v) => {
+  if (v == null || v === 0) return '0'
+  const amount = parseFloat(v)
+  // 数据库存储的就是元，直接显示，添加千位分隔符
+  return Math.floor(amount).toLocaleString('zh-CN')
+}
+
 const getNodeClass = (node) => `role-${node.role?.toLowerCase()}`
-const getTagType = (node) => ({ 'START': 'primary', 'SPLIT': 'warning', 'SPLIT_MATCH': 'warning', 'EQUAL_MATCH': 'success', 'EQUAL': 'success', 'TO_MERGE': 'success', 'TO_TRANSITION': 'danger', 'FIREWALL': 'info', 'END': 'danger', 'MERGE': 'success', 'REMAINING': 'danger', 'FALLBACK': 'info' }[node.matchType] || 'success')
-const getTagLabel = (node) => ({ 'START': '起始', 'SPLIT': '拆分', 'SPLIT_MATCH': '拆分', 'EQUAL_MATCH': '等额', 'TO_MERGE': '合并中', 'TO_TRANSITION': '→过渡', 'EQUAL': '等额', 'MERGE': '合并节点', 'FIREWALL': '过渡', 'END': '结束', 'REMAINING': '剩余', 'FALLBACK': '兜底' }[node.matchType] || node.matchType)
+const getTagType = (node) => ({ 'START': 'primary', 'SPLIT': 'warning', 'SPLIT_MATCH': 'warning', 'EQUAL_MATCH': 'success', 'TO_MERGE': 'success', 'TO_TRANSITION': 'danger', 'FIREWALL': 'info', 'END': 'danger', 'MERGE': 'success', 'REMAINING': 'danger' }[node.matchType] || 'success')
+const getTagLabel = (node) => ({ 'START': '起始', 'SPLIT': '拆分', 'SPLIT_MATCH': '拆分', 'EQUAL_MATCH': '等额', 'TO_MERGE': '合并中', 'TO_TRANSITION': '→过渡', 'EQUAL': '等额', 'MERGE': '合并节点', 'FIREWALL': '过渡', 'END': '结束', 'REMAINING': '剩余' }[node.matchType] || node.matchType)
 const getRoleLabel = (role) => ({ 'START': '初始公司', 'NORMAL': '普通公司', 'FIREWALL': '过渡公司', 'END': '结尾公司' }[role] || role)
 const getRoleTypeTag = (role) => ({ 'START': 'primary', 'NORMAL': '', 'FIREWALL': 'warning', 'END': 'danger' }[role] || '')
-const getMatchTypeLabel = (matchType) => ({ 'START': '起始', 'EQUAL': '等额匹配', 'EQUAL_MATCH': '等额匹配', 'SPLIT': '拆分匹配', 'SPLIT_MATCH': '拆分匹配', 'TO_MERGE': '合并到节点', 'TO_TRANSITION': '流向过渡公司', 'MERGE': '合并节点', 'FIREWALL': '过渡', 'END': '结束', 'REMAINING': '剩余未分配', 'FALLBACK': '兜底匹配' }[matchType] || matchType)
-const getMatchTypeTag = (matchType) => ({ 'START': 'primary', 'EQUAL': 'success', 'EQUAL_MATCH': 'success', 'SPLIT': 'warning', 'SPLIT_MATCH': 'warning', 'TO_MERGE': 'success', 'TO_TRANSITION': 'danger', 'MERGE': 'success', 'FIREWALL': 'info', 'END': 'danger', 'REMAINING': 'danger', 'FALLBACK': 'info' }[matchType] || '')
+const getMatchTypeLabel = (matchType) => ({ 'START': '起始', 'EQUAL': '等额匹配', 'EQUAL_MATCH': '等额匹配', 'SPLIT': '拆分匹配', 'SPLIT_MATCH': '拆分匹配', 'TO_MERGE': '合并到节点', 'TO_TRANSITION': '流向过渡公司', 'MERGE': '合并节点', 'FIREWALL': '过渡', 'END': '结束', 'REMAINING': '剩余未分配' }[matchType] || matchType)
+const getMatchTypeTag = (matchType) => ({ 'START': 'primary', 'EQUAL': 'success', 'EQUAL_MATCH': 'success', 'SPLIT': 'warning', 'SPLIT_MATCH': 'warning', 'TO_MERGE': 'success', 'TO_TRANSITION': 'danger', 'MERGE': 'success', 'FIREWALL': 'info', 'END': 'danger', 'REMAINING': 'danger' }[matchType] || '')
 </script>
 
 <style scoped>

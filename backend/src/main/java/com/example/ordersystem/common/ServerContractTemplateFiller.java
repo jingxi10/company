@@ -118,18 +118,20 @@ public class ServerContractTemplateFiller {
         CellStyle defaultStyle = getDefaultCellStyle(workbook);
         CellStyle borderStyle = getDefaultBorderCellStyle(workbook);
         CellStyle moneyStyle = createMoneyCellStyle(workbook, borderStyle);
+        CellStyle boldStyle = createBoldCellStyle(workbook, defaultStyle);
+        CellStyle borderBoldStyle = createBoldCellStyle(workbook, borderStyle);
 
-        // 填充甲方乙方信息
-        fillPartyInfo(sheet, defaultStyle);
+        // 填充甲方乙方信息（使用加粗样式）
+        fillPartyInfo(sheet, boldStyle);
 
         // 填充合同编号
         modifyCell(sheet, 2, 6, CONTRACT_NUMBER, defaultStyle, "合同编号");
 
-        // 填充产品信息
-        fillProductInfo(sheet, borderStyle, moneyStyle);
+        // 填充产品信息（产品名称使用加粗样式）
+        fillProductInfo(sheet, borderStyle, borderBoldStyle, moneyStyle);
 
-        // 填充签字信息
-        fillSignatureInfo(sheet, defaultStyle);
+        // 填充签字信息（公司名称使用加粗样式，日期使用默认样式）
+        fillSignatureInfo(sheet, boldStyle, defaultStyle);
 
         System.out.println("【合同】工作表填充完成");
     }
@@ -144,9 +146,14 @@ public class ServerContractTemplateFiller {
 
     /**
      * 填充产品信息
+     * @param borderStyle 边框样式
+     * @param borderBoldStyle 边框加粗样式（用于产品名称）
+     * @param moneyStyle 货币样式
      */
-    private  void fillProductInfo(Sheet sheet, CellStyle borderStyle, CellStyle moneyStyle) {
-        modifyCell(sheet, 7, 2, PRODUCTNAME, borderStyle, "产品名称");
+    private  void fillProductInfo(Sheet sheet, CellStyle borderStyle, CellStyle borderBoldStyle, CellStyle moneyStyle) {
+        // 产品名称加粗并在前后添加星号
+        String productNameWithStars = "*" + PRODUCTNAME + "*";
+        modifyCell(sheet, 7, 2, productNameWithStars, borderBoldStyle, "产品名称");
         modifyCell(sheet, 7, 3, PRODUCTMODEL, borderStyle, "型号配置");
         modifyCell(sheet, 7, 4, PRODUCTUNIT, borderStyle, "单位");
         modifyCell(sheet, 7, 5, PRODUCTQUANTITY, borderStyle, "数量（42台）");
@@ -156,13 +163,15 @@ public class ServerContractTemplateFiller {
 
     /**
      * 填充签字信息
+     * @param boldStyle 加粗样式（用于公司名称）
+     * @param dateStyle 日期样式
      */
-    private  void fillSignatureInfo(Sheet sheet, CellStyle style) {
+    private  void fillSignatureInfo(Sheet sheet, CellStyle boldStyle, CellStyle dateStyle) {
 //        String currentDate = getCurrentDate();
-        modifyCell(sheet, 32, 2, UNIT_NAME_PREFIX + PARTYANAME, style, "单位名称（章）：");
-        modifyCell(sheet, 32, 4, UNIT_NAME_PREFIX + PARTYBNAME, style, "单位名称（章）：");
-        modifyCell(sheet, 33, 2, DATE_PREFIX + DATE, style, "日期");
-        modifyCell(sheet, 33, 6, DATE_PREFIX + DATE, style, "日期");
+        modifyCell(sheet, 32, 2, UNIT_NAME_PREFIX + PARTYANAME, boldStyle, "单位名称（章）：");
+        modifyCell(sheet, 32, 4, UNIT_NAME_PREFIX + PARTYBNAME, boldStyle, "单位名称（章）：");
+        modifyCell(sheet, 33, 2, DATE_PREFIX + DATE, dateStyle, "日期");
+        modifyCell(sheet, 33, 6, DATE_PREFIX + DATE, dateStyle, "日期");
     }
 
     /**

@@ -53,6 +53,9 @@ public class CompanyVO implements Serializable {
     @Schema(description = "品名")
     private String productName;
 
+    @Schema(description = "产品型号")
+    private String productModel;
+
     @Schema(description = "总金额")
     private String totalAmount;
 

@@ -13,6 +13,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
@@ -173,7 +174,8 @@ public class SchedulingServiceImpl implements SchedulingService {
             Long pageSize,
             String mainCompany,
             String partnerCompany,
-            String category
+            String category,
+            String productName
     ) {
         // 将 serverCode 转换为服务器名称（server01 -> 服务器01）
         String serverName = convertServerCodeToName(serverCode);
@@ -203,6 +205,11 @@ public class SchedulingServiceImpl implements SchedulingService {
         // 类目筛选
         if (StringUtils.hasText(category)) {
             queryWrapper.eq(SchedulingCompany::getCategory, category);
+        }
+        
+        // 品名筛选
+        if (StringUtils.hasText(productName)) {
+            queryWrapper.eq(SchedulingCompany::getProductName, productName);
         }
         
         // 按创建时间倒序
@@ -377,6 +384,8 @@ public class SchedulingServiceImpl implements SchedulingService {
                     br.setAmount(record.getAmount());
                     br.setProfit(record.getProfit());
                     br.setCategory(record.getCategory());
+                    br.setProductName(record.getProductName());  // 设置品名
+                    br.setProductModel(record.getProductModel());  // 设置产品型号
                     br.setRemark(record.getRemark());
                     br.setBizDate(record.getBizDate() != null ? record.getBizDate().toString() : null);
                     
@@ -513,6 +522,8 @@ public class SchedulingServiceImpl implements SchedulingService {
         company.setAmount(record.getAmount());
         company.setProfit(record.getProfit() != null ? record.getProfit() : BigDecimal.ZERO);
         company.setCategory(record.getCategory());
+        company.setProductName(record.getProductName());  // 设置品名
+        company.setProductModel(record.getProductModel());  // 设置产品型号
         company.setRemark(record.getRemark());
         company.setBizDate(record.getBizDate());
         
@@ -558,6 +569,8 @@ public class SchedulingServiceImpl implements SchedulingService {
             existing.setProfit(record.getProfit());
         }
         existing.setCategory(record.getCategory());
+        existing.setProductName(record.getProductName());  // 设置品名
+        existing.setProductModel(record.getProductModel());  // 设置产品型号
         existing.setRemark(record.getRemark());
         if (record.getBizDate() != null) {
             existing.setBizDate(record.getBizDate());
@@ -698,5 +711,34 @@ public class SchedulingServiceImpl implements SchedulingService {
         }
         
         schedulingCompanyMapper.deleteById(recordId);
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public int updateProductModelByProductName(String productName, String productModel) {
+        log.info("批量更新产品型号: productName={}, productModel={}", productName, productModel);
+        
+        // 构建更新条件：所有品名匹配的记录
+        LambdaQueryWrapper<SchedulingCompany> queryWrapper = new LambdaQueryWrapper<>();
+        queryWrapper.eq(SchedulingCompany::getProductName, productName);
+        
+        // 查询符合条件的记录数
+        Long count = schedulingCompanyMapper.selectCount(queryWrapper);
+        log.info("找到 {} 条品名为 {} 的记录", count, productName);
+        
+        if (count == 0) {
+            log.warn("未找到品名为 {} 的记录", productName);
+            return 0;
+        }
+        
+        // 批量更新
+        SchedulingCompany updateEntity = new SchedulingCompany();
+        updateEntity.setProductModel(productModel);
+        updateEntity.setUpdatedAt(java.time.LocalDateTime.now());
+        
+        int updateCount = schedulingCompanyMapper.update(updateEntity, queryWrapper);
+        log.info("成功更新 {} 条记录的产品型号为: {}", updateCount, productModel);
+        
+        return updateCount;
     }
 }

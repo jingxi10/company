@@ -14,7 +14,7 @@
             <div class="info-item">件数: {{ node.itemCount }}</div>
             <div class="info-item">利润: {{ node.profitRetention }}</div>
             <div class="info-item highlight">单价: {{ formatNumber(node.unitPrice) }}</div>
-            <div class="info-item highlight">总额: {{ formatNumber(node.totalAmount) }}</div>
+            <div class="info-item highlight">总额: {{ formatTotalAmount(node.totalAmount) }}</div>
           </div>
           <el-tag size="small" type="success" class="node-tag">合并节点</el-tag>
         </div>
@@ -33,7 +33,7 @@
             <div class="info-item">件数: {{ node.itemCount }}</div>
             <div class="info-item">利润: {{ node.profitRetention }}</div>
             <div class="info-item highlight">单价: {{ formatNumber(node.unitPrice) }}</div>
-            <div class="info-item highlight">总额: {{ formatNumber(node.totalAmount) }}</div>
+            <div class="info-item highlight">总额: {{ formatTotalAmount(node.totalAmount) }}</div>
           </div>
           <el-tag size="small" :type="getTagType()" class="node-tag">{{ getTagLabel() }}</el-tag>
         </div>
@@ -72,7 +72,7 @@
                       <div class="info-item">件数: {{ child.itemCount }}</div>
                       <div class="info-item">利润: {{ child.profitRetention }}</div>
                       <div class="info-item highlight">单价: {{ formatNumber(child.unitPrice) }}</div>
-                      <div class="info-item highlight">总额: {{ formatNumber(child.totalAmount) }}</div>
+                      <div class="info-item highlight">总额: {{ formatTotalAmount(child.totalAmount) }}</div>
                     </div>
                     <el-tag size="small" type="success" class="node-tag">合并节点</el-tag>
                   </div>
@@ -89,7 +89,7 @@
                       <div class="info-item">件数: {{ child.itemCount }}</div>
                       <div class="info-item">利润: {{ child.profitRetention }}</div>
                       <div class="info-item highlight">单价: {{ formatNumber(child.unitPrice) }}</div>
-                      <div class="info-item highlight">总额: {{ formatNumber(child.totalAmount) }}</div>
+                      <div class="info-item highlight">总额: {{ formatTotalAmount(child.totalAmount) }}</div>
                     </div>
                     <el-tag size="small" :type="getTagTypeFor(child)" class="node-tag">{{ getTagLabelFor(child) }}</el-tag>
                   </div>
@@ -133,6 +133,14 @@ const displayChildren = computed(() => {
 })
 
 const formatNumber = (v) => (v == null ? '0' : Math.round(parseFloat(v)))
+
+// 格式化总金额：显示个位数（元），添加千位分隔符
+const formatTotalAmount = (v) => {
+  if (v == null || v === 0) return '0'
+  const amount = parseFloat(v)
+  // 数据库存储的就是元，直接显示，添加千位分隔符
+  return Math.floor(amount).toLocaleString('zh-CN')
+}
 
 const getNodeClass = () => {
   const role = props.node.role?.toLowerCase()
