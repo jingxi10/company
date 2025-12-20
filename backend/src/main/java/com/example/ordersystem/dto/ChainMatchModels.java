@@ -172,6 +172,7 @@ public class ChainMatchModels {
         private BigDecimal totalAmount = BigDecimal.ZERO;     // 总金额（计算得出）
         private String productName;       // 品名
         private String productModel;      // 产品型号
+        private Integer level;            // 层级（用于限制合并范围）
 
         public int getNodeId() {
             return nodeId;
@@ -267,6 +268,14 @@ public class ChainMatchModels {
 
         public void setProductModel(String productModel) {
             this.productModel = productModel;
+        }
+
+        public Integer getLevel() {
+            return level;
+        }
+
+        public void setLevel(Integer level) {
+            this.level = level;
         }
     }
 

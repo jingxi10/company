@@ -220,7 +220,7 @@ public class ChainMatchService {
                             maxEqualMatch = 1 + random.nextInt(3);  // 小数值（<200票）：1-3次
                         }
                         
-                        chain.getLogs().add("【开始容差匹配】" + parentNode.getCompanyName() + 
+                        chain.getLogs().add("【开始等额匹配】" + parentNode.getCompanyName() + 
                                 "（开票量=" + targetQuantity + "，允许匹配" + maxEqualMatch + "次）");
                         
                         ChainNode currentNode = parentNode;
@@ -235,14 +235,9 @@ public class ChainMatchService {
                             if (!matches.isEmpty()) {
                                 CompanyInvoiceData matchCompany = matches.get(0);
                                 
-                                // 计算开票量差异
-                                int diff = Math.abs(matchCompany.getInvoiceQuantity() - qty);
-                                double diffPercent = (double) diff / qty * 100;
-                                
-                                chain.getLogs().add("【容差匹配" + (i+1) + "/" + maxEqualMatch + "】" + 
-                                        currentNode.getCompanyName() + "(" + qty + "票) → " + 
-                                        matchCompany.getCompanyName() + "(" + matchCompany.getInvoiceQuantity() + "票)" +
-                                        "（差异: " + diff + "票, " + String.format("%.2f", diffPercent) + "%）");
+                                chain.getLogs().add("【等额匹配" + (i+1) + "/" + maxEqualMatch + "】" + 
+                                        currentNode.getCompanyName() + "(开票量:" + qty + ") → " + 
+                                        matchCompany.getCompanyName() + "(开票量:" + matchCompany.getInvoiceQuantity() + ")");
                                 
                                 ChainNode matchNode = createNode(nodeIdSeq[0]++, matchCompany, "NORMAL", "EQUAL", currentNode);
                                 chain.getNodes().add(matchNode);
@@ -390,16 +385,41 @@ public class ChainMatchService {
                         break;
                     }
                     
-                    // 尝试不同的组合大小找到匹配
+                    // 尝试不同的组合大小找到匹配，限制合并范围
                     boolean foundMatch = false;
                     
-                    // 尝试2-6个节点的组合（扩大范围）
-                    int maxSize = Math.min(6, toMerge.size());
+                    // 限制合并范围：只合并相邻层级的节点（最多跨2层）
+                    final int MAX_LEVEL_DIFF = 2;
+                    
+                    // 尝试2-4个节点的组合（减少范围，避免跨太多公司）
+                    int maxSize = Math.min(4, toMerge.size());
                     for (int trySize = 2; trySize <= maxSize && !foundMatch; trySize++) {
                         // 尝试所有可能的组合
                         List<List<Integer>> combinations = getCombinations(toMerge.size(), trySize);
                         
                         for (List<Integer> combo : combinations) {
+                            // 检查层级范围：组合中的节点层级差不能超过MAX_LEVEL_DIFF
+                            List<ChainNode> comboNodes = combo.stream()
+                                    .map(toMerge::get)
+                                    .collect(Collectors.toList());
+                            
+                            // 获取最小和最大层级
+                            int minLevel = comboNodes.stream()
+                                    .map(ChainNode::getLevel)
+                                    .filter(l -> l != null)
+                                    .min(Integer::compareTo)
+                                    .orElse(0);
+                            int maxLevel = comboNodes.stream()
+                                    .map(ChainNode::getLevel)
+                                    .filter(l -> l != null)
+                                    .max(Integer::compareTo)
+                                    .orElse(0);
+                            
+                            // 如果层级跨度太大，跳过这个组合
+                            if (maxLevel - minLevel > MAX_LEVEL_DIFF) {
+                                continue;
+                            }
+                            
                             int comboQuantity = combo.stream().mapToInt(i -> toMerge.get(i).getInvoiceQuantity()).sum();
                             List<CompanyInvoiceData> mergeMatches = findEqualMatches(candidatePool, usedCompanyIds, comboQuantity);
                             
@@ -489,21 +509,15 @@ public class ChainMatchService {
                             toMerge.remove(0);
                             CompanyInvoiceData matchCompany = singleMatch.get(0);
                             
-                            // 计算开票量差异
-                            Integer singleQty = singleNode.getInvoiceQuantity();
-                            int diff = Math.abs(matchCompany.getInvoiceQuantity() - singleQty);
-                            double diffPercent = singleQty > 0 ? (double) diff / singleQty * 100 : 0;
-                            
                             ChainNode matchNode = createNode(nodeIdSeq[0]++, matchCompany, "NORMAL", "EQUAL", singleNode);
                             chain.getNodes().add(matchNode);
                             chain.getEdges().add(createEdge(singleNode.getNodeId(), matchNode.getNodeId(), "EQUAL"));
                             usedCompanyIds.add(matchCompany.getId());
                             profitHolder[0] = profitHolder[0].add(safeProfit(matchCompany.getProfitRetention()));
                             
-                            chain.getLogs().add("【单节点容差匹配】" + 
-                                    singleNode.getCompanyName() + "(" + singleQty + "票) → " + 
-                                    matchCompany.getCompanyName() + "(" + matchCompany.getInvoiceQuantity() + "票)" +
-                                    "（差异: " + diff + "票, " + String.format("%.2f", diffPercent) + "%）");
+                            chain.getLogs().add("【单节点等额匹配】" + 
+                                    singleNode.getCompanyName() + "(开票量:" + singleNode.getInvoiceQuantity() + ") → " + 
+                                    matchCompany.getCompanyName() + "(开票量:" + matchCompany.getInvoiceQuantity() + ")");
                             mergeResults.add(matchNode);
                             foundMatch = true;
                             noMatchCount = 0;
@@ -552,12 +566,37 @@ public class ChainMatchService {
                         
                         boolean found = false;
                         
-                        // 尝试2-8个节点的各种组合（扩大范围）
-                        int maxSize = Math.min(8, toForceMerge.size());
+                        // 限制合并范围：只合并相邻层级的节点（最多跨2层）
+                        final int MAX_LEVEL_DIFF = 2;
+                        
+                        // 尝试2-4个节点的各种组合（减少范围）
+                        int maxSize = Math.min(4, toForceMerge.size());
                         for (int size = 2; size <= maxSize && !found; size++) {
                             List<List<Integer>> combos = getCombinations(toForceMerge.size(), size);
                             
                             for (List<Integer> combo : combos) {
+                                // 检查层级范围：组合中的节点层级差不能超过MAX_LEVEL_DIFF
+                                List<ChainNode> comboNodes = combo.stream()
+                                        .map(toForceMerge::get)
+                                        .collect(Collectors.toList());
+                                
+                                // 获取最小和最大层级
+                                int minLevel = comboNodes.stream()
+                                        .map(ChainNode::getLevel)
+                                        .filter(l -> l != null)
+                                        .min(Integer::compareTo)
+                                        .orElse(0);
+                                int maxLevel = comboNodes.stream()
+                                        .map(ChainNode::getLevel)
+                                        .filter(l -> l != null)
+                                        .max(Integer::compareTo)
+                                        .orElse(0);
+                                
+                                // 如果层级跨度太大，跳过这个组合
+                                if (maxLevel - minLevel > MAX_LEVEL_DIFF) {
+                                    continue;
+                                }
+                                
                                 int qty = combo.stream().mapToInt(i -> toForceMerge.get(i).getInvoiceQuantity()).sum();
                                 List<CompanyInvoiceData> matches = findEqualMatches(candidatePool, usedCompanyIds, qty);
                                 
@@ -1297,10 +1336,18 @@ public class ChainMatchService {
         node.setProductName(company.getProductName());  // 设置品名
         node.setProductModel(company.getProductModel());  // 设置产品型号
         
+        // 设置层级：如果有上游节点，层级=上游层级+1，否则为0
+        if (upstreamNode != null && upstreamNode.getLevel() != null) {
+            node.setLevel(upstreamNode.getLevel() + 1);
+        } else {
+            node.setLevel(0);  // 起始节点层级为0
+        }
+        
         // 调试日志：检查从数据库读取的产品信息
         System.out.println("【创建节点】" + company.getCompanyName() + 
                 "，品名=" + company.getProductName() + 
-                "，产品型号=" + company.getProductModel());
+                "，产品型号=" + company.getProductModel() +
+                "，层级=" + node.getLevel());
 
         // 计算单价和总金额
         if (upstreamNode == null || "START".equals(role)) {
@@ -1459,7 +1506,7 @@ public class ChainMatchService {
     }
 
     /**
-     * 查找等额匹配的公司（允许±5%容差）
+     * 查找等额匹配的公司（严格等额，开票量必须完全相等）
      */
     private List<CompanyInvoiceData> findEqualMatches(List<CompanyInvoiceData> pool, 
                                                      Set<Integer> usedIds, 
@@ -1468,15 +1515,11 @@ public class ChainMatchService {
             return Collections.emptyList();
         }
         
-        // 计算容差范围（±5%）
-        double tolerance = targetQuantity * MATCH_TOLERANCE;
-        int lowerBound = (int) Math.floor(targetQuantity - tolerance);  // 下界：95%
-        int upperBound = (int) Math.ceil(targetQuantity + tolerance);   // 上界：105%
-        
+        // 严格等额匹配：开票量必须完全相等
         return pool.stream()
                 .filter(c -> !usedIds.contains(c.getId()))
                 .filter(c -> c.getInvoiceQuantity() != null)
-                .filter(c -> c.getInvoiceQuantity() >= lowerBound && c.getInvoiceQuantity() <= upperBound)
+                .filter(c -> targetQuantity.equals(c.getInvoiceQuantity()))  // 必须完全相等
                 .collect(Collectors.toList());
     }
 
