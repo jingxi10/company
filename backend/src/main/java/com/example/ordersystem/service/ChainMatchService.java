@@ -30,8 +30,8 @@ public class ChainMatchService {
     @Autowired
     private SchedulingCompanyMapper schedulingCompanyMapper;
     
-    // 匹配容差：允许开票量在±5%范围内都视为可匹配
-    private static final double MATCH_TOLERANCE = 0.05; // 5%
+    // 匹配容差：等额匹配必须完全相等，不允许误差
+    private static final double MATCH_TOLERANCE = 0.0; // 0%容差，必须完全相等
 
     /**
      * 执行链条匹配
@@ -674,32 +674,14 @@ public class ChainMatchService {
                             }
                         }
                         
-                        // 如果组合找不到，尝试找任意可用公司继续
+                        // 如果组合找不到，不再强制匹配任意公司，而是保留节点等待结尾公司处理
                         if (!found && !toForceMerge.isEmpty()) {
                             ChainNode singleNode = toForceMerge.get(0);
                             Integer nodeQty = singleNode.getInvoiceQuantity();
                             
-                            // 找任意一个可用公司
-                            List<CompanyInvoiceData> anyCompanies = candidatePool.stream()
-                                    .filter(c -> !usedCompanyIds.contains(c.getId()))
-                                    .filter(c -> c.getInvoiceQuantity() != null && c.getInvoiceQuantity() > 0)
-                                    .limit(1)
-                                    .collect(Collectors.toList());
-                            
-                            if (!anyCompanies.isEmpty()) {
-                                toForceMerge.remove(0);
-                                CompanyInvoiceData anyCompany = anyCompanies.get(0);
-                                ChainNode anyNode = createNode(nodeIdSeq[0]++, anyCompany, "NORMAL", "EQUAL", singleNode);
-                                chain.getNodes().add(anyNode);
-                                chain.getEdges().add(createEdge(singleNode.getNodeId(), anyNode.getNodeId(), "EQUAL"));
-                                usedCompanyIds.add(anyCompany.getId());
-                                profitHolder[0] = profitHolder[0].add(safeProfit(anyCompany.getProfitRetention()));
-                                
-                                chain.getLogs().add("【任意匹配】" + singleNode.getCompanyName() + "(" + nodeQty + ") → " + 
-                                        anyCompany.getCompanyName() + "(" + anyCompany.getInvoiceQuantity() + ")");
-                                forceMergeResults.add(anyNode);
-                                found = true;
-                            }
+                            chain.getLogs().add("【等待结尾】" + singleNode.getCompanyName() + "(" + nodeQty + 
+                                    ") 无法等额/合并/拆分，等待流向结尾公司");
+                            // 不移除，保留在 toForceMerge 中，最后会流向结尾公司
                         }
                         
                         if (!found) {
@@ -713,7 +695,7 @@ public class ChainMatchService {
                         }
                     }
                     
-                    // 剩余无法合并的放回
+                    // 剩余无法合并的放回waitingForMerge，最后会流向结尾公司
                     waitingForMerge.addAll(toForceMerge);
                     nextRoundNodes.addAll(forceMergeResults);
                 }

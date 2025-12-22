@@ -44,8 +44,8 @@ public class AutoMatchServiceImpl implements AutoMatchService {
     private static final String END_COMPANY = "结尾公司";
     private static final String START_COMPANY = "初始公司";
     
-    // 匹配容差：允许开票量在±5%范围内都视为可匹配
-    private static final BigDecimal MATCH_TOLERANCE = BigDecimal.valueOf(0.05); // 5%容差
+    // 匹配容差：等额匹配必须完全相等，不允许误差
+    private static final BigDecimal MATCH_TOLERANCE = BigDecimal.ZERO; // 0%容差，必须完全相等
     
     @Override
     @Transactional
@@ -176,9 +176,12 @@ public class AutoMatchServiceImpl implements AutoMatchService {
                             BigDecimal companyAmount = getInvoiceAmount(company);
                             if (companyAmount.compareTo(BigDecimal.ZERO) > 0) {
                                 // 使用容差匹配：允许±5%范围内的公司都视为"等额"
-                                if (canEqualMatch && isWithinTolerance(companyAmount, currentAmount)) {
+                                boolean withinTolerance = isWithinTolerance(companyAmount, currentAmount);
+                                if (canEqualMatch && withinTolerance) {
+                                    log.info("【等额候选】上游：{}（{}），候选下游：{}（{}），在±5%容差范围内", 
+                                        currentName, currentAmount, company.getCompanyName(), companyAmount);
                                     equalCompanies.add(company); // 容差范围内视为等额
-                                } else if (companyAmount.compareTo(currentAmount) < 0 && !isWithinTolerance(companyAmount, currentAmount)) {
+                                } else if (companyAmount.compareTo(currentAmount) < 0 && !withinTolerance) {
                                     smallerCompanies.add(company); // 小于且不在容差范围内
                                 }
                             }
@@ -200,9 +203,26 @@ public class AutoMatchServiceImpl implements AutoMatchService {
                 // 优先等额匹配（只匹配1个，形成单链条 A→B→C→D）
                 if (!equalCompanies.isEmpty() && canEqualMatch) {
                     Company equalDownstream = equalCompanies.get(0);
-                    BigDecimal downstreamProfitRetention = getProfitRetention(equalDownstream);
-                    BigDecimal newChainProfit = chainProfit.add(downstreamProfitRetention);
                     BigDecimal downstreamAmount = getInvoiceAmount(equalDownstream);
+                    
+                    // 【关键校验】再次确认下游开票量在上游的±5%范围内，防止错误匹配
+                    if (!isWithinTolerance(downstreamAmount, currentAmount)) {
+                        log.error("【BUG检测】等额匹配校验失败！上游：{}（{}），下游：{}（{}），差异过大，跳过此匹配", 
+                            currentName, currentAmount, equalDownstream.getCompanyName(), downstreamAmount);
+                        equalCompanies.remove(0); // 移除不合格的公司
+                        // 继续尝试下一个，如果还有的话
+                        if (!equalCompanies.isEmpty()) {
+                            equalDownstream = equalCompanies.get(0);
+                            downstreamAmount = getInvoiceAmount(equalDownstream);
+                        } else {
+                            equalDownstream = null;
+                        }
+                    }
+                    
+                    // 只有通过校验才执行匹配
+                    if (equalDownstream != null && isWithinTolerance(downstreamAmount, currentAmount)) {
+                        BigDecimal downstreamProfitRetention = getProfitRetention(equalDownstream);
+                        BigDecimal newChainProfit = chainProfit.add(downstreamProfitRetention);
                     
                     AutoMatchVO match = new AutoMatchVO();
                     if (current.isMergeNode) {
@@ -232,6 +252,25 @@ public class AutoMatchServiceImpl implements AutoMatchService {
                     match.setUpstreamUnitPrice(currentUnitPrice);
                     match.setDownstreamProfitRetention(downstreamProfitRetention);
                     
+                    // 计算下游单价和总金额（修复：等额匹配时也需要计算）
+                    Integer downstreamItemCount = getItemCount(equalDownstream);
+                    if (currentUnitPrice != null && downstreamItemCount != null && downstreamItemCount > 0) {
+                        BigDecimal itemCountDecimal = new BigDecimal(downstreamItemCount);
+                        // 下游总金额 = (件数 × 上游单价 × 利润留存) + (件数 × 上游单价)
+                        BigDecimal part1 = itemCountDecimal.multiply(currentUnitPrice).multiply(downstreamProfitRetention);
+                        BigDecimal part2 = itemCountDecimal.multiply(currentUnitPrice);
+                        BigDecimal downstreamTotalAmount = part1.add(part2);
+                        // 下游单价 = 下游总金额 ÷ 件数
+                        BigDecimal downstreamUnitPrice = downstreamTotalAmount.divide(itemCountDecimal, 4, BigDecimal.ROUND_HALF_UP);
+                        
+                        match.setDownstreamItemCount(downstreamItemCount);
+                        match.setDownstreamTotalAmount(downstreamTotalAmount);
+                        match.setDownstreamUnitPrice(downstreamUnitPrice);
+                        
+                        log.info("等额匹配计算 - 上游单价：{}，下游件数：{}，下游利润留存：{}，下游总金额：{}，下游单价：{}", 
+                            currentUnitPrice, downstreamItemCount, downstreamProfitRetention, downstreamTotalAmount, downstreamUnitPrice);
+                    }
+                    
                     allMatchResults.add(match);
                     usedCompanies.add(equalDownstream.getId());
                     assignedDownstreams.add(equalDownstream);
@@ -247,6 +286,7 @@ public class AutoMatchServiceImpl implements AutoMatchService {
                         chainProfitReached = true;
                         log.info("====== 链条{}利润达阈值 {} ======", chainIndex, PROFIT_THRESHOLD);
                     }
+                    } // 结束 if (equalDownstream != null && isWithinTolerance)
                 }
                 
                 // 如果没有等额匹配，尝试拆分匹配（必须完全消化）
@@ -303,6 +343,22 @@ public class AutoMatchServiceImpl implements AutoMatchService {
                             match.setChain(currentName + " -> " + downstream.getCompanyName());
                             match.setUpstreamUnitPrice(currentUnitPrice);
                             match.setDownstreamProfitRetention(downstreamProfitRetention);
+                            
+                            // 计算下游单价和总金额（修复：拆分匹配时也需要计算）
+                            Integer downstreamItemCount = getItemCount(downstream);
+                            if (currentUnitPrice != null && downstreamItemCount != null && downstreamItemCount > 0) {
+                                BigDecimal itemCountDecimal = new BigDecimal(downstreamItemCount);
+                                // 下游总金额 = (件数 × 上游单价 × 利润留存) + (件数 × 上游单价)
+                                BigDecimal part1 = itemCountDecimal.multiply(currentUnitPrice).multiply(downstreamProfitRetention);
+                                BigDecimal part2 = itemCountDecimal.multiply(currentUnitPrice);
+                                BigDecimal downstreamTotalAmount = part1.add(part2);
+                                // 下游单价 = 下游总金额 ÷ 件数
+                                BigDecimal downstreamUnitPrice = downstreamTotalAmount.divide(itemCountDecimal, 4, BigDecimal.ROUND_HALF_UP);
+                                
+                                match.setDownstreamItemCount(downstreamItemCount);
+                                match.setDownstreamTotalAmount(downstreamTotalAmount);
+                                match.setDownstreamUnitPrice(downstreamUnitPrice);
+                            }
                             
                             allMatchResults.add(match);
                             usedCompanies.add(downstream.getId());
@@ -712,32 +768,25 @@ public class AutoMatchServiceImpl implements AutoMatchService {
     }
     
     /**
-     * 判断两个开票量是否在容差范围内（±5%）
-     * 例如：targetAmount=100，则companyAmount在95-105范围内都返回true
+     * 判断两个开票量是否相等（等额匹配必须完全相等）
      * 
      * @param companyAmount 候选公司的开票量
      * @param targetAmount 目标开票量
-     * @return true表示在容差范围内，可以匹配
+     * @return true表示完全相等，可以等额匹配
      */
     private boolean isWithinTolerance(BigDecimal companyAmount, BigDecimal targetAmount) {
-        if (companyAmount == null || targetAmount == null || targetAmount.compareTo(BigDecimal.ZERO) == 0) {
+        if (companyAmount == null || targetAmount == null) {
             return false;
         }
         
-        // 计算容差范围：目标值 ± 5%
-        BigDecimal tolerance = targetAmount.multiply(MATCH_TOLERANCE); // 5%的容差值
-        BigDecimal lowerBound = targetAmount.subtract(tolerance); // 下界：95%
-        BigDecimal upperBound = targetAmount.add(tolerance); // 上界：105%
+        // 等额匹配：必须完全相等
+        boolean isEqual = companyAmount.compareTo(targetAmount) == 0;
         
-        // 检查候选值是否在范围内
-        boolean withinRange = companyAmount.compareTo(lowerBound) >= 0 && companyAmount.compareTo(upperBound) <= 0;
-        
-        if (withinRange) {
-            log.debug("开票量 {} 在目标 {} 的容差范围内（{}~{}）", 
-                companyAmount, targetAmount, lowerBound, upperBound);
+        if (isEqual) {
+            log.debug("开票量 {} 与目标 {} 完全相等，可以等额匹配", companyAmount, targetAmount);
         }
         
-        return withinRange;
+        return isEqual;
     }
     
     /**
