@@ -383,29 +383,67 @@ public class AutoMatchServiceImpl implements AutoMatchService {
                         remainingAmount = BigDecimal.ZERO;
                         
                     } else {
-                        // 无法完全消化，结束当前节点的处理
-                        log.warn("公司 {} 无法完全拆分（需要：{}，可分配：{}，差额：{}），链条终止", 
-                            currentName, remainingAmount, totalSmallAmount, remainingAmount.subtract(totalSmallAmount));
+                        // 无法完全消化，但不终止链条，继续尝试部分匹配
+                        log.info("公司 {} 无法完全拆分（需要：{}，可分配：{}），尝试部分匹配", 
+                            currentName, remainingAmount, totalSmallAmount);
                         
-                        // 标记为无法分配
-                        AutoMatchVO remainingMatch = new AutoMatchVO();
-                        if (current.isMergeNode) {
-                            remainingMatch.setMainCompanyId(null);
-                            remainingMatch.setMainCompanyName(current.mergeName);
-                        } else {
-                            remainingMatch.setMainCompanyId(currentCompany.getId());
-                            remainingMatch.setMainCompanyName(currentCompany.getCompanyName());
+                        // 即使不能完全消化，也执行部分匹配（有多少匹配多少）
+                        if (!validDownstreams.isEmpty()) {
+                            for (Company downstream : validDownstreams) {
+                                BigDecimal downstreamProfitRetention = getProfitRetention(downstream);
+                                BigDecimal newChainProfit = chainProfit.add(downstreamProfitRetention);
+                                BigDecimal downstreamAmount = getInvoiceAmount(downstream);
+                                
+                                AutoMatchVO match = new AutoMatchVO();
+                                if (current.isMergeNode) {
+                                    match.setMainCompanyId(null);
+                                    match.setMainCompanyName(current.mergeName);
+                                    match.setMainCompanyInvoiceAmount(current.mergeAmount);
+                                } else {
+                                    match.setMainCompanyId(currentCompany.getId());
+                                    match.setMainCompanyName(currentCompany.getCompanyName());
+                                    match.setMainCompanyInvoiceAmount(getInvoiceAmount(currentCompany));
+                                }
+                                match.setPartnerCompanyId(downstream.getId());
+                                match.setPartnerCompanyName(downstream.getCompanyName());
+                                match.setPartnerCompanyInvoiceAmount(downstreamAmount);
+                                match.setMatchType("PARTIAL_MATCH");
+                                match.setMatchDescription(String.format("链条%d-第%d层-部分匹配（分配：%s，链条利润：%.3f）", 
+                                    chainIndex, currentLevel, downstreamAmount, newChainProfit));
+                                match.setChain(currentName + " -> " + downstream.getCompanyName());
+                                match.setUpstreamUnitPrice(currentUnitPrice);
+                                match.setDownstreamProfitRetention(downstreamProfitRetention);
+                                
+                                Integer downstreamItemCount = getItemCount(downstream);
+                                if (currentUnitPrice != null && downstreamItemCount != null && downstreamItemCount > 0) {
+                                    BigDecimal itemCountDecimal = new BigDecimal(downstreamItemCount);
+                                    BigDecimal part1 = itemCountDecimal.multiply(currentUnitPrice).multiply(downstreamProfitRetention);
+                                    BigDecimal part2 = itemCountDecimal.multiply(currentUnitPrice);
+                                    BigDecimal downstreamTotalAmount = part1.add(part2);
+                                    BigDecimal downstreamUnitPrice = downstreamTotalAmount.divide(itemCountDecimal, 4, BigDecimal.ROUND_HALF_UP);
+                                    match.setDownstreamItemCount(downstreamItemCount);
+                                    match.setDownstreamTotalAmount(downstreamTotalAmount);
+                                    match.setDownstreamUnitPrice(downstreamUnitPrice);
+                                }
+                                
+                                allMatchResults.add(match);
+                                usedCompanies.add(downstream.getId());
+                                assignedDownstreams.add(downstream);
+                                remainingAmount = remainingAmount.subtract(downstreamAmount);
+                                chainProfit = newChainProfit;
+                                newConsecutiveEqualMatchCount = 0;
+                                
+                                log.info("部分匹配：{} -> {}，票额：{}，链条利润：{}", 
+                                    currentName, downstream.getCompanyName(), downstreamAmount, chainProfit);
+                                
+                                if (chainProfit.compareTo(PROFIT_THRESHOLD) >= 0) {
+                                    chainProfitReached = true;
+                                    log.info("====== 链条{}利润达阈值 {} ======", chainIndex, PROFIT_THRESHOLD);
+                                    break;
+                                }
+                            }
                         }
-                        remainingMatch.setMainCompanyInvoiceAmount(currentAmount);
-                        remainingMatch.setPartnerCompanyId(null);
-                        remainingMatch.setPartnerCompanyName("【无法完全拆分】");
-                        remainingMatch.setPartnerCompanyInvoiceAmount(remainingAmount);
-                        remainingMatch.setMatchType("REMAINING");
-                        remainingMatch.setMatchDescription(String.format("链条%d-第%d层无法完全拆分：需要%s，可分配%s", 
-                            chainIndex, currentLevel, remainingAmount, totalSmallAmount));
-                        allMatchResults.add(remainingMatch);
-                        
-                        remainingAmount = BigDecimal.ZERO; // 终止当前节点
+                        // 不终止，继续处理剩余（如果有的话）
                     }
                 }
                 
@@ -491,8 +529,8 @@ public class AutoMatchServiceImpl implements AutoMatchService {
                         
                         remainingAmount = BigDecimal.ZERO;
                     } else {
-                        // 无法合并，记录剩余
-                        log.warn("公司 {} 还有剩余票额：{}（无法合并）", currentName, remainingAmount);
+                        // 无法合并，记录剩余金额
+                        log.info("公司 {} 还有剩余票额：{}，无法找到合适的下游公司", currentName, remainingAmount);
                         
                         AutoMatchVO remainingMatch = new AutoMatchVO();
                         if (current.isMergeNode) {
